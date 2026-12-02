@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	bootstrapv1 "github.com/rancher/cluster-api-provider-rke2/bootstrap/api/v1beta2"
 	"github.com/rancher/cluster-api-provider-rke2/pkg/secret"
@@ -54,13 +55,15 @@ runcmd:
 	EtcdRestoreScriptPath = "/opt/rke2-etcd-restore.sh"
 
 	// etcdRestoreScript restores etcd from a snapshot in the S3 store before rke2-server starts for the first time.
-	// Arguments: request id, snapshot name, data directory.
+	// Arguments: request id, snapshot name, data directory, and the time (seconds since the epoch, 0 for none) after
+	// which nothing is restored any more: bootstrap data outlives the restore, and a machine that is started again
+	// from it later must not restore the old snapshot again.
 	// The reset runs as a transient systemd unit so that the rke2 binary is started as rke2-server.service starts
 	// it (same SELinux transition, same environment files). If the reset fails rke2-server is masked: a server that
 	// started anyway would found a new, empty cluster under the identity of the lost one. On success the script
 	// leaves a manifest with a ConfigMap that tells the control plane provider which request was restored.
 	etcdRestoreScript = `#!/bin/sh
-ID="$1"; SNAPSHOT="$2"; DATA="${3:-/var/lib/rancher/rke2}"
+ID="$1"; SNAPSHOT="$2"; DATA="${3:-/var/lib/rancher/rke2}"; NOT_AFTER="${4:-0}"
 log() { echo "rke2-etcd-restore: $*"; }
 fail() {
   log "FAILED: $*" >&2
@@ -70,6 +73,10 @@ fail() {
 }
 [ -n "$ID" ] && [ -n "$SNAPSHOT" ] || fail "usage: $0 <request id> <snapshot name> [data dir]"
 if [ -d "$DATA/server/db/etcd" ]; then log "etcd data exists in $DATA/server/db/etcd; nothing is restored"; exit 0; fi
+case "$NOT_AFTER" in *[!0-9]*|"") fail "the time limit $NOT_AFTER of the restore request is not a number";; esac
+if [ "$NOT_AFTER" -gt 0 ] && [ "$(date +%s)" -gt "$NOT_AFTER" ]; then
+  fail "restore request $ID expired at $(date -u -d "@$NOT_AFTER" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$NOT_AFTER"): this machine was started again from old bootstrap data. Nothing is restored and rke2-server does not start; delete the machine"
+fi
 RKE2=$(systemctl show -p ExecStart --value rke2-server.service 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1)
 [ -x "$RKE2" ] || RKE2=$(PATH="$PATH:/usr/local/bin:/opt/rke2/bin:$DATA/bin" command -v rke2) || fail "no rke2 binary found"
 log "restoring snapshot $SNAPSHOT (request $ID) with $RKE2"
@@ -107,6 +114,8 @@ type EtcdRestoreInput struct {
 	SnapshotName string
 	// DataDir is the data directory of RKE2 on the node; empty means the default.
 	DataDir string
+	// NotAfter is the time after which the node restores nothing any more; zero means no limit.
+	NotAfter time.Time
 }
 
 // ControlPlaneInput defines the context to generate a controlplane instance user data.
@@ -186,5 +195,10 @@ func etcdRestoreCommand(input *EtcdRestoreInput) (string, error) {
 		return "", fmt.Errorf("etcd restore: data directory %q is not a plain absolute path", dataDir)
 	}
 
-	return fmt.Sprintf("%s %s %s %s", EtcdRestoreScriptPath, input.ID, input.SnapshotName, dataDir), nil
+	notAfter := int64(0)
+	if !input.NotAfter.IsZero() {
+		notAfter = input.NotAfter.Unix()
+	}
+
+	return fmt.Sprintf("%s %s %s %s %d", EtcdRestoreScriptPath, input.ID, input.SnapshotName, dataDir, notAfter), nil
 }

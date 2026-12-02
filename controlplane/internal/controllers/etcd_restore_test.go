@@ -493,6 +493,42 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		expectNothingTouched()
 	})
 
+	It("goes on from the state the API server holds, not from the object of a cache that has not seen it yet", func() {
+		request("r1", false)
+		Expect(reconcile()).To(BeTrue())
+		now = now.Add(time.Minute)
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().FailedProbes).To(BeEquivalentTo(2))
+
+		// What the API server holds: the request and the state after two probes.
+		stored := &controlplanev1.RKE2ControlPlane{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(rcp), stored)).To(Succeed())
+		stored.Annotations = map[string]string{
+			controlplanev1.EtcdRestoreAnnotation:       rcp.Annotations[controlplanev1.EtcdRestoreAnnotation],
+			controlplanev1.EtcdRestoreStatusAnnotation: rcp.Annotations[controlplanev1.EtcdRestoreStatusAnnotation],
+		}
+		Expect(cl.Update(ctx, stored)).To(Succeed())
+
+		// What a reconcile gets that follows the write at once: the object from before it.
+		delete(rcp.Annotations, controlplanev1.EtcdRestoreStatusAnnotation)
+		r.etcdRestoreReader = cl
+
+		now = now.Add(time.Minute)
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().FailedProbes).To(BeEquivalentTo(3), "the count must not start again")
+		Expect(status().FirstFailedProbe.Time).To(BeTemporally("==", now.Add(-2*time.Minute)))
+
+		By("a request that was withdrawn at the API server is withdrawn, whatever the cache says")
+		stored.Annotations = nil
+		Expect(cl.Update(ctx, stored)).To(Succeed())
+
+		before := probes
+		Expect(reconcile()).To(BeFalse())
+		Expect(probes).To(Equal(before))
+		Expect(rcp.Annotations).ToNot(HaveKey(controlplanev1.EtcdRestoreAnnotation))
+		expectNothingTouched()
+	})
+
 	It("deletes no machine when the API server answers at the last look", func() {
 		request("r1", false)
 		observe()
@@ -591,7 +627,12 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 
 		restore := &bootstrapv1.EtcdRestoreBootstrap{}
 		Expect(json.Unmarshal([]byte(config.Annotations[bootstrapv1.EtcdRestoreAnnotation]), restore)).To(Succeed())
-		Expect(*restore).To(Equal(bootstrapv1.EtcdRestoreBootstrap{ID: "r1", SnapshotName: snapshot}))
+		Expect(restore.ID).To(Equal("r1"))
+		Expect(restore.SnapshotName).To(Equal(snapshot))
+		// The node may start the restore until the controller has given up on it, and a little longer.
+		Expect(restore.NotAfter).ToNot(BeNil())
+		Expect(restore.NotAfter.Time).To(BeTemporally(">", now.Add(etcdRestoreDefaultTimeout)))
+		Expect(restore.NotAfter.Time).To(BeTemporally("<=", now.Add(etcdRestoreDefaultTimeout+etcdRestoreNodeMargin)))
 
 		By("not creating a second machine in later passes")
 		for range 3 {

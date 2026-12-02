@@ -534,11 +534,16 @@ func (r *RKE2ConfigReconciler) handleEtcdRestore(ctx context.Context, scope *Sco
 		return refuse("the token Secret of the cluster is empty")
 	}
 
-	return r.generateInitControlPlane(ctx, scope, certificates, token, &cloudinit.EtcdRestoreInput{
+	input := &cloudinit.EtcdRestoreInput{
 		ID:           restore.ID,
 		SnapshotName: restore.SnapshotName,
 		DataDir:      scope.Config.Spec.AgentConfig.DataDir,
-	})
+	}
+	if restore.NotAfter != nil {
+		input.NotAfter = restore.NotAfter.Time
+	}
+
+	return r.generateInitControlPlane(ctx, scope, certificates, token, input)
 }
 
 // generateInitControlPlane generates and stores the bootstrap data of an init control plane node.
