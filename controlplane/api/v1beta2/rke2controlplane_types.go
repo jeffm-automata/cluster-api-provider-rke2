@@ -632,15 +632,17 @@ type EtcdRestorePhase string
 const (
 	// EtcdRestorePhaseChecking means the controller verifies that the control plane is gone. Nothing is changed.
 	EtcdRestorePhaseChecking EtcdRestorePhase = "Checking"
-	// EtcdRestorePhaseRestoring means one new machine restores the snapshot. No existing machine is touched.
+	// EtcdRestorePhaseRemovingMachines means the control plane was found gone and the machines from before are
+	// deleted, so that none of them can join the cluster that is restored next.
+	EtcdRestorePhaseRemovingMachines EtcdRestorePhase = "RemovingMachines"
+	// EtcdRestorePhaseRestoring means one new machine restores the snapshot before RKE2 starts on it.
 	EtcdRestorePhaseRestoring EtcdRestorePhase = "Restoring"
-	// EtcdRestorePhaseReplacingMachines means the restored API answers and the machines from before are deleted.
-	EtcdRestorePhaseReplacingMachines EtcdRestorePhase = "ReplacingMachines"
 	// EtcdRestorePhaseCompleted means the restore is done; ordinary reconciliation scales the control plane up again.
 	EtcdRestorePhaseCompleted EtcdRestorePhase = "Completed"
 	// EtcdRestorePhaseRefused means a check failed and nothing was changed.
 	EtcdRestorePhaseRefused EtcdRestorePhase = "Refused"
-	// EtcdRestorePhaseFailed means the restore machine did not bring up the restored cluster; it was removed again.
+	// EtcdRestorePhaseFailed means the restore machine did not bring up the restored cluster; it was removed again and
+	// the control plane has no machine. A new request (another id) can be made.
 	EtcdRestorePhaseFailed EtcdRestorePhase = "Failed"
 )
 
