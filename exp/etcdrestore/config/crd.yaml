@@ -1,0 +1,60 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: etcdrestores.etcdrestore.e3p.io
+spec:
+  group: etcdrestore.e3p.io
+  scope: Namespaced
+  names: {kind: EtcdRestore, listKind: EtcdRestoreList, plural: etcdrestores, singular: etcdrestore}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources: {status: {}}
+    additionalPrinterColumns:
+    - {name: Cluster, type: string, jsonPath: .spec.clusterName}
+    - {name: Snapshot, type: string, jsonPath: .spec.snapshotName}
+    - {name: Phase, type: string, jsonPath: .status.phase}
+    - {name: Started, type: string, jsonPath: .status.startedAt}
+    - {name: Completed, type: string, jsonPath: .status.completedAt}
+    - {name: Message, type: string, jsonPath: .status.message, priority: 1}
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: One restore of an RKE2 cluster's etcd from a snapshot. One object is one run; it is never run twice.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [clusterName, snapshotName]
+            x-kubernetes-validations:
+            - rule: self == oldSelf
+              message: a restore cannot be changed; create a new object
+            properties:
+              clusterName:
+                type: string
+                minLength: 1
+                maxLength: 63
+                description: The Cluster API Cluster in this object's namespace.
+              snapshotName:
+                type: string
+                minLength: 1
+                maxLength: 253
+                pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+                description: The name RKE2 lists the snapshot under.
+              source:
+                type: string
+                enum: [auto, local, s3]
+                default: auto
+                description: auto takes the file on a present server node, else the object in the S3 bucket.
+              timeouts:
+                type: object
+                properties:
+                  armSeconds: {type: integer, minimum: 60, maximum: 3600}
+                  peerSeconds: {type: integer, minimum: 30, maximum: 3600}
+                  resetSeconds: {type: integer, minimum: 60, maximum: 7200}
+                  joinSeconds: {type: integer, minimum: 120, maximum: 14400}
+                  readySeconds: {type: integer, minimum: 60, maximum: 7200}
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true

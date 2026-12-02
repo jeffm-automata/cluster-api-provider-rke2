@@ -1,0 +1,31 @@
+# Rights of the restore controller and of a requester. Nothing here grants anything in a namespace by itself except
+# listing restore objects: the two namespace roles are bound per tenant namespace (deploy/tenant-namespace.yaml.tpl).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: e3p-restore-controller-list, labels: {e3p/task: RESTORE}}
+rules:
+- {apiGroups: [etcdrestore.e3p.io], resources: [etcdrestores], verbs: [list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: e3p-restore-controller-list, labels: {e3p/task: RESTORE}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: e3p-restore-controller-list}
+subjects: [{kind: ServiceAccount, name: etcd-restore-controller, namespace: e3p-restore-system}]
+---
+# What the controller needs in a namespace whose clusters it may restore.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: e3p-restore-controller-namespace, labels: {e3p/task: RESTORE}}
+rules:
+- {apiGroups: [etcdrestore.e3p.io], resources: [etcdrestores], verbs: [get, list, patch]}   # patch: the finalizer
+- {apiGroups: [etcdrestore.e3p.io], resources: [etcdrestores/status], verbs: [get, patch, update]}
+- {apiGroups: [cluster.x-k8s.io], resources: [clusters], verbs: [get, patch]}   # patch: spec.paused during a restore
+- {apiGroups: [cluster.x-k8s.io], resources: [machines], verbs: [get, list]}
+- {apiGroups: [""], resources: [secrets], verbs: [get]}                          # <cluster>-kubeconfig
+---
+# What somebody who may request a restore needs in the namespace of the cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: e3p-restore-requester, labels: {e3p/task: RESTORE}}
+rules:
+- {apiGroups: [etcdrestore.e3p.io], resources: [etcdrestores], verbs: [create, get, list, watch, delete]}

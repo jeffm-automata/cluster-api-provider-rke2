@@ -1,0 +1,9 @@
+# The image a product would ship (the lab delivers the same binary through ConfigMaps, see lab/restore/install.sh).
+FROM registry.suse.com/bci/golang:1.24 AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /etcd-restore-controller ./cmd/etcd-restore-controller
+FROM registry.suse.com/bci/bci-micro:15.7
+COPY --from=build /etcd-restore-controller /etcd-restore-controller
+USER 65532:65532
+ENTRYPOINT ["/etcd-restore-controller"]
