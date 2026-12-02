@@ -43,8 +43,10 @@ runcmd:
   - 'systemctl mask rke2-agent.service || true'
   - 'systemctl enable rke2-server.service'
 {{- if .EtcdRestoreCommand }}
-  - {{printf "%%q" .EtcdRestoreCommand}}{{ end }}
+  - {{printf "%%q" .EtcdRestoreCommand}}
+{{- else }}
   - 'systemctl start rke2-server.service'
+{{- end }}
   - 'mkdir -p /run/cluster-api'
   - '{{ .SentinelFileCommand }}'
 {{- template "commands" .PostRKE2Commands }}
@@ -58,21 +60,34 @@ runcmd:
 	// Arguments: request id, snapshot name, data directory, and the time (seconds since the epoch, 0 for none) after
 	// which nothing is restored any more: bootstrap data outlives the restore, and a machine that is started again
 	// from it later must not restore the old snapshot again.
+	//
+	// A server that started without the restored data would found a new, empty cluster under the identity of the
+	// lost one. So rke2-server is started by this script only, after a restore that succeeded, and from the moment
+	// the script begins until then a drop-in of the unit refuses every start (also the one of a reboot). The
+	// drop-in is used, not "systemctl mask": a unit whose file is in /etc/systemd/system cannot be masked.
+	//
 	// The reset runs as a transient systemd unit so that the rke2 binary is started as rke2-server.service starts
-	// it (same SELinux transition, same environment files). If the reset fails rke2-server is masked: a server that
-	// started anyway would found a new, empty cluster under the identity of the lost one. On success the script
-	// leaves a manifest with a ConfigMap that tells the control plane provider which request was restored.
+	// it (same SELinux transition, same environment files). On success the script leaves a manifest with a
+	// ConfigMap that tells the control plane provider which request was restored.
 	etcdRestoreScript = `#!/bin/sh
 ID="$1"; SNAPSHOT="$2"; DATA="${3:-/var/lib/rancher/rke2}"; NOT_AFTER="${4:-0}"
+UNITS="${RKE2_ETCD_RESTORE_UNIT_DIR:-/etc/systemd/system}"
+PENDING="$DATA/etcd-restore.pending"; BLOCK="$UNITS/rke2-server.service.d/00-etcd-restore.conf"
 log() { echo "rke2-etcd-restore: $*"; }
 fail() {
   log "FAILED: $*" >&2
-  systemctl mask rke2-server.service >/dev/null 2>&1
   echo "$*" > "$DATA/etcd-restore.failed" 2>/dev/null
+  systemctl disable rke2-server.service >/dev/null 2>&1
   exit 1
 }
-[ -n "$ID" ] && [ -n "$SNAPSHOT" ] || fail "usage: $0 <request id> <snapshot name> [data dir]"
-if [ -d "$DATA/server/db/etcd" ]; then log "etcd data exists in $DATA/server/db/etcd; nothing is restored"; exit 0; fi
+[ -n "$ID" ] && [ -n "$SNAPSHOT" ] || { log "usage: $0 <request id> <snapshot name> [data dir] [not after]" >&2; exit 1; }
+if [ -d "$DATA/server/db/etcd" ] && [ ! -e "$PENDING" ]; then
+  log "etcd data exists in $DATA/server/db/etcd; nothing is restored"
+  systemctl start rke2-server.service; exit $?
+fi
+mkdir -p "$DATA" "$UNITS/rke2-server.service.d" && : > "$PENDING" \
+  && printf '[Unit]\nAssertPathExists=!%s\n' "$PENDING" > "$BLOCK" && systemctl daemon-reload \
+  || { log "FAILED: cannot keep rke2-server from starting ($BLOCK); nothing is restored and rke2-server is not started" >&2; systemctl disable rke2-server.service >/dev/null 2>&1; exit 1; }
 case "$NOT_AFTER" in *[!0-9]*|"") fail "the time limit $NOT_AFTER of the restore request is not a number";; esac
 if [ "$NOT_AFTER" -gt 0 ] && [ "$(date +%s)" -gt "$NOT_AFTER" ]; then
   fail "restore request $ID expired at $(date -u -d "@$NOT_AFTER" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$NOT_AFTER"): this machine was started again from old bootstrap data. Nothing is restored and rke2-server does not start; delete the machine"
@@ -102,7 +117,9 @@ data:
   restoredAt: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 EOF
 chmod 600 "$DATA/server/manifests/rke2-etcd-restore.yaml"
-log "snapshot $SNAPSHOT restored; rke2-server starts with the restored data"
+rm -f "$PENDING" "$DATA/etcd-restore.failed"
+log "snapshot $SNAPSHOT restored; starting rke2-server with the restored data"
+systemctl start rke2-server.service
 `
 )
 

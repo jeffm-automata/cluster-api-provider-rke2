@@ -62,7 +62,8 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 		restore := index(EtcdRestoreScriptPath + " r1 " + snapshot + " /var/lib/rancher/rke2 1796230000")
 		Expect(restore).To(BeNumerically(">", 0), "runcmd: %v", parsed.RunCmd)
 		Expect(index("systemctl enable rke2-server.service")).To(Equal(restore - 1))
-		Expect(index("systemctl start rke2-server.service")).To(Equal(restore + 1))
+		Expect(index("systemctl start rke2-server.service")).To(Equal(-1), "only the script starts rke2-server, after a restore that succeeded")
+		Expect(index("mkdir -p /run/cluster-api")).To(Equal(restore + 1))
 		Expect(index("echo pre")).To(BeNumerically("<", restore))
 
 		found := false
@@ -113,7 +114,22 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 	)
 
 	Context("the script on a node", func() {
-		var dir, data, bin, calls, notAfter string
+		var dir, data, bin, calls, notAfter, units string
+
+		// blocked says whether a start of rke2-server is refused: the drop-in is there and so is the file it asserts absent.
+		blocked := func() bool {
+			dropIn, err := os.ReadFile(filepath.Join(units, "rke2-server.service.d", "00-etcd-restore.conf"))
+			if err != nil {
+				return false
+			}
+
+			pending := filepath.Join(data, "etcd-restore.pending")
+			Expect(string(dropIn)).To(Equal("[Unit]\nAssertPathExists=!" + pending + "\n"))
+
+			_, err = os.Stat(pending)
+
+			return err == nil
+		}
 
 		// run executes the script with stand-ins for systemctl, systemd-run and journalctl.
 		// resetExit is what the stand-in of `rke2 server --cluster-reset` ends with; with createEtcd it leaves etcd data.
@@ -140,7 +156,7 @@ case "$1" in show) echo "{ path=`+filepath.Join(bin, "rke2")+` ; argv[]=rke2 ser
 exit `+resetExit)
 
 			cmd := exec.Command("/bin/sh", script, "r1", snapshot, data, notAfter) //nolint:gosec
-			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "RKE2_ETCD_RESTORE_UNIT_DIR=" + units}
 			out, err := cmd.CombinedOutput()
 
 			code := 0
@@ -166,6 +182,7 @@ exit `+resetExit)
 			data = filepath.Join(dir, "rke2")
 			bin = filepath.Join(dir, "bin")
 			calls = filepath.Join(dir, "calls")
+			units = filepath.Join(dir, "units")
 			Expect(os.MkdirAll(data, 0o700)).To(Succeed())
 			Expect(os.MkdirAll(bin, 0o700)).To(Succeed())
 		})
@@ -182,7 +199,9 @@ exit `+resetExit)
 			Expect(code).To(BeZero(), log)
 			Expect(log).To(ContainSubstring("server --cluster-reset --cluster-reset-restore-path=" + snapshot))
 			Expect(log).To(ContainSubstring(filepath.Join(bin, "rke2")), "the binary of rke2-server.service is used")
-			Expect(log).ToNot(ContainSubstring("systemctl mask"))
+			Expect(blocked()).To(BeFalse(), "after a restore that succeeded rke2-server may start")
+			Expect(log).To(MatchRegexp(`(?s)systemctl daemon-reload.*systemd-run.*systemctl start rke2-server.service`),
+				"the start is blocked before the reset and rke2-server is started after it")
 
 			manifest, err := os.ReadFile(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml"))
 			Expect(err).ToNot(HaveOccurred())
@@ -200,20 +219,43 @@ exit `+resetExit)
 			Expect(marker.Data).To(HaveKeyWithValue("snapshotName", snapshot))
 		})
 
-		It("masks rke2-server when the reset fails, so that no empty cluster starts", func() {
+		It("keeps rke2-server from starting when the reset fails, so that no empty cluster starts", func() {
 			code, log := run("1", false)
 			Expect(code).To(Equal(1), log)
-			Expect(log).To(ContainSubstring("systemctl mask rke2-server.service"))
+			Expect(blocked()).To(BeTrue())
+			Expect(log).ToNot(ContainSubstring("systemctl start"))
+			Expect(log).To(ContainSubstring("systemctl disable rke2-server.service"))
 			Expect(log).To(ContainSubstring("object not found"), "the reason from the journal is reported")
 			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
 			Expect(filepath.Join(data, "etcd-restore.failed")).To(BeAnExistingFile())
 		})
 
-		It("masks rke2-server when the reset reports success but left no etcd data", func() {
+		It("keeps rke2-server from starting when the reset reports success but left no etcd data", func() {
 			code, log := run("0", false)
 			Expect(code).To(Equal(1), log)
-			Expect(log).To(ContainSubstring("systemctl mask rke2-server.service"))
+			Expect(blocked()).To(BeTrue())
+			Expect(log).ToNot(ContainSubstring("systemctl start"))
 			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
+		})
+
+		It("restores nothing and starts nothing when the start cannot be blocked", func() {
+			Expect(os.WriteFile(units, []byte("not a directory"), 0o600)).To(Succeed())
+
+			code, log := run("0", true)
+			Expect(code).To(Equal(1), log)
+			Expect(log).ToNot(ContainSubstring("systemd-run"))
+			Expect(log).ToNot(ContainSubstring("systemctl start"))
+		})
+
+		It("restores a node on which an earlier attempt was interrupted", func() {
+			// etcd data that a reset left half done, and the mark that the restore had not finished.
+			Expect(os.MkdirAll(filepath.Join(data, "server", "db", "etcd"), 0o700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(data, "etcd-restore.pending"), nil, 0o600)).To(Succeed())
+
+			code, log := run("0", true)
+			Expect(code).To(BeZero(), log)
+			Expect(log).To(ContainSubstring("systemd-run"))
+			Expect(blocked()).To(BeFalse())
 		})
 
 		It("restores nothing after the time limit of the request, and keeps rke2-server from starting", func() {
@@ -223,7 +265,8 @@ exit `+resetExit)
 			code, log := run("0", true)
 			Expect(code).To(Equal(1), log)
 			Expect(log).To(ContainSubstring("expired"))
-			Expect(log).To(ContainSubstring("systemctl mask rke2-server.service"))
+			Expect(blocked()).To(BeTrue())
+			Expect(log).ToNot(ContainSubstring("systemctl start"))
 			Expect(log).ToNot(ContainSubstring("systemd-run"))
 			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
 		})
@@ -250,7 +293,8 @@ exit `+resetExit)
 			code, log := run("1", false)
 			Expect(code).To(BeZero(), log)
 			Expect(log).ToNot(ContainSubstring("systemd-run"))
-			Expect(log).ToNot(ContainSubstring("systemctl mask"))
+			Expect(log).To(ContainSubstring("systemctl start rke2-server.service"), "an ordinary start, as without a restore")
+			Expect(blocked()).To(BeFalse())
 			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
 		})
 	})
