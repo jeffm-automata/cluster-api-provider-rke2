@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -224,6 +225,12 @@ func (r *RKE2ConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if ptr.Deref(scope.Config.Status.Initialization.DataSecretCreated, false) {
 		// In any other case just return as the config is already generated and need not be generated again.
 		return ctrl.Result{}, nil
+	}
+
+	// A control plane machine that restores etcd from a snapshot is an init node although the Cluster is initialized.
+	// The control plane provider marks its RKE2Config; nothing else can.
+	if _, ok := scope.Config.Annotations[bootstrapv1.EtcdRestoreAnnotation]; ok {
+		return r.handleEtcdRestore(ctx, scope)
 	}
 
 	// Note: can't use IsFalse here because we need to handle the absence of the condition as well as false.
@@ -452,6 +459,94 @@ func (r *RKE2ConfigReconciler) handleClusterNotInitialized(ctx context.Context, 
 		scope.Logger.Info("RKE2 server token generated and stored in Secret!")
 	}
 
+	return r.generateInitControlPlane(ctx, scope, certificates, token, nil)
+}
+
+// handleEtcdRestore handles the first machine of a control plane that is rebuilt from an etcd snapshot: it gets an
+// init configuration with the token and the certificate authorities the lost cluster had, and restores the snapshot
+// before RKE2 starts. Nothing is generated here: a new token could not decrypt the bootstrap data in the snapshot,
+// and new certificate authorities would not be the ones the snapshot and the remaining nodes trust.
+func (r *RKE2ConfigReconciler) handleEtcdRestore(ctx context.Context, scope *Scope) (ctrl.Result, error) {
+	refuse := func(message string) (ctrl.Result, error) {
+		scope.Logger.Info("Refusing etcd restore bootstrap", "reason", message)
+		conditions.Set(scope.Config, metav1.Condition{
+			Type:    bootstrapv1.RKE2ConfigDataSecretAvailableCondition,
+			Status:  metav1.ConditionFalse,
+			Reason:  bootstrapv1.RKE2ConfigDataSecretNotAvailableReason,
+			Message: "etcd restore: " + message,
+		})
+
+		return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
+	}
+
+	if !scope.HasControlPlaneOwner() {
+		return refuse("the RKE2Config does not belong to a control plane Machine")
+	}
+
+	restore := &bootstrapv1.EtcdRestoreBootstrap{}
+	if err := json.Unmarshal([]byte(scope.Config.Annotations[bootstrapv1.EtcdRestoreAnnotation]), restore); err != nil ||
+		restore.ID == "" || restore.SnapshotName == "" {
+		return refuse("annotation " + bootstrapv1.EtcdRestoreAnnotation + " does not carry an id and a snapshot name")
+	}
+
+	if scope.Config.Spec.AgentConfig.Format == bootstrapv1.Ignition {
+		return refuse("the Ignition format is not supported")
+	}
+
+	if scope.ControlPlane.Spec.ServerConfig.Etcd.BackupConfig.S3 == nil {
+		return refuse("the control plane has no S3 target for etcd snapshots (spec.serverConfig.etcd.backupConfig.s3)")
+	}
+
+	certificates := secret.NewCertificatesForInitialControlPlane()
+	if _, found := scope.ControlPlane.Annotations[controlplanev1.LegacyRKE2ControlPlane]; found {
+		certificates = secret.NewCertificatesForLegacyControlPlane()
+	}
+
+	if err := certificates.Lookup(ctx, r.Client, util.ObjectKey(scope.Cluster)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("etcd restore: looking up certificates: %w", err)
+	}
+
+	for _, certificate := range certificates {
+		if certificate.GetKeyPair() == nil {
+			return refuse(fmt.Sprintf("certificate Secret %s of the cluster does not exist; it is never generated for a restore",
+				secret.Name(scope.Cluster.Name, certificate.GetPurpose())))
+		}
+	}
+
+	conditions.Set(scope.Config, metav1.Condition{
+		Type:   bootstrapv1.RKE2ConfigCertificatesAvailableCondition,
+		Status: metav1.ConditionTrue,
+		Reason: bootstrapv1.RKE2ConfigCertificatesAvailableReason,
+	})
+
+	token, err := r.getRegistrationTokenFromSecretValue(ctx, bsutil.TokenName(scope.Cluster.Name), scope.Cluster.Namespace)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return refuse("the token Secret of the cluster does not exist; it is never generated for a restore")
+		}
+
+		return ctrl.Result{}, err
+	}
+
+	if token == "" {
+		return refuse("the token Secret of the cluster is empty")
+	}
+
+	return r.generateInitControlPlane(ctx, scope, certificates, token, &cloudinit.EtcdRestoreInput{
+		ID:           restore.ID,
+		SnapshotName: restore.SnapshotName,
+		DataDir:      scope.Config.Spec.AgentConfig.DataDir,
+	})
+}
+
+// generateInitControlPlane generates and stores the bootstrap data of an init control plane node.
+func (r *RKE2ConfigReconciler) generateInitControlPlane( //nolint:funlen
+	ctx context.Context,
+	scope *Scope,
+	certificates secret.Certificates,
+	token string,
+	etcdRestore *cloudinit.EtcdRestoreInput,
+) (ctrl.Result, error) {
 	registrationAddress := scope.Cluster.Spec.ControlPlaneEndpoint.Host
 	if scope.ControlPlane.Spec.RegistrationMethod == controlplanev1.RegistrationMethodAddress &&
 		scope.ControlPlane.Spec.RegistrationAddress != "" {
@@ -545,6 +640,7 @@ func (r *RKE2ConfigReconciler) handleClusterNotInitialized(ctx context.Context, 
 			AdditionalArbitraryData: scope.Config.Spec.AgentConfig.AdditionalUserData.Data,
 		},
 		Certificates: certificates,
+		EtcdRestore:  etcdRestore,
 	}
 
 	var userData []byte

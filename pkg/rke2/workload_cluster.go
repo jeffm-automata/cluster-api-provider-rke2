@@ -41,6 +41,7 @@ import (
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
 	"sigs.k8s.io/cluster-api/util/patch"
 
+	bootstrapv1 "github.com/rancher/cluster-api-provider-rke2/bootstrap/api/v1beta2"
 	controlplanev1 "github.com/rancher/cluster-api-provider-rke2/controlplane/api/v1beta2"
 	"github.com/rancher/cluster-api-provider-rke2/pkg/etcd"
 )
@@ -261,6 +262,23 @@ func (w *Workload) PatchNodes(ctx context.Context, cp *ControlPlane) error {
 	}
 
 	return kerrors.NewAggregate(errList)
+}
+
+// EtcdRestoreMarker returns the id in the ConfigMap that the first machine of a restored control plane writes
+// after `rke2 server --cluster-reset --cluster-reset-restore-path` succeeded.
+func (w *Workload) EtcdRestoreMarker(ctx context.Context) (string, error) {
+	marker := &corev1.ConfigMap{}
+
+	key := ctrlclient.ObjectKey{Name: bootstrapv1.EtcdRestoreMarkerName, Namespace: metav1.NamespaceSystem}
+	if err := w.Get(ctx, key, marker); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+
+		return "", fmt.Errorf("reading ConfigMap %s: %w", key, err)
+	}
+
+	return marker.Data["id"], nil
 }
 
 // ClusterStatus returns the status of the cluster.

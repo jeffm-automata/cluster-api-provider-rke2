@@ -18,7 +18,10 @@ package cloudinit
 
 import (
 	"fmt"
+	"regexp"
+	"strings"
 
+	bootstrapv1 "github.com/rancher/cluster-api-provider-rke2/bootstrap/api/v1beta2"
 	"github.com/rancher/cluster-api-provider-rke2/pkg/secret"
 )
 
@@ -38,18 +41,83 @@ runcmd:
   - '/opt/rke2-cis-script.sh'{{ end }}
   - 'systemctl mask rke2-agent.service || true'
   - 'systemctl enable rke2-server.service'
+{{- if .EtcdRestoreCommand }}
+  - {{printf "%%q" .EtcdRestoreCommand}}{{ end }}
   - 'systemctl start rke2-server.service'
   - 'mkdir -p /run/cluster-api'
   - '{{ .SentinelFileCommand }}'
 {{- template "commands" .PostRKE2Commands }}
 {{ .AdditionalCloudInit -}}
 `
+
+	// EtcdRestoreScriptPath is where the restore script is written on the first machine of a restored control plane.
+	EtcdRestoreScriptPath = "/opt/rke2-etcd-restore.sh"
+
+	// etcdRestoreScript restores etcd from a snapshot in the S3 store before rke2-server starts for the first time.
+	// Arguments: request id, snapshot name, data directory.
+	// The reset runs as a transient systemd unit so that the rke2 binary is started as rke2-server.service starts
+	// it (same SELinux transition, same environment files). If the reset fails rke2-server is masked: a server that
+	// started anyway would found a new, empty cluster under the identity of the lost one. On success the script
+	// leaves a manifest with a ConfigMap that tells the control plane provider which request was restored.
+	etcdRestoreScript = `#!/bin/sh
+ID="$1"; SNAPSHOT="$2"; DATA="${3:-/var/lib/rancher/rke2}"
+log() { echo "rke2-etcd-restore: $*"; }
+fail() {
+  log "FAILED: $*" >&2
+  systemctl mask rke2-server.service >/dev/null 2>&1
+  echo "$*" > "$DATA/etcd-restore.failed" 2>/dev/null
+  exit 1
+}
+[ -n "$ID" ] && [ -n "$SNAPSHOT" ] || fail "usage: $0 <request id> <snapshot name> [data dir]"
+if [ -d "$DATA/server/db/etcd" ]; then log "etcd data exists in $DATA/server/db/etcd; nothing is restored"; exit 0; fi
+RKE2=$(systemctl show -p ExecStart --value rke2-server.service 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1)
+[ -x "$RKE2" ] || RKE2=$(PATH="$PATH:/usr/local/bin:/opt/rke2/bin:$DATA/bin" command -v rke2) || fail "no rke2 binary found"
+log "restoring snapshot $SNAPSHOT (request $ID) with $RKE2"
+systemd-run --quiet --wait --collect --unit rke2-etcd-restore -p Type=exec -p RuntimeMaxSec=1500 -p KillMode=mixed \
+  -p EnvironmentFile=-/etc/default/rke2-server -p EnvironmentFile=-/etc/sysconfig/rke2-server \
+  -p EnvironmentFile=-/usr/local/lib/systemd/system/rke2-server.env -p EnvironmentFile=-/usr/lib/systemd/system/rke2-server.env \
+  -p EnvironmentFile=-/opt/rke2/lib/systemd/system/rke2-server.env \
+  "$RKE2" server --cluster-reset "--cluster-reset-restore-path=$SNAPSHOT"
+rc=$?
+[ $rc -eq 0 ] || fail "rke2 server --cluster-reset --cluster-reset-restore-path=$SNAPSHOT ended with $rc: $(journalctl -u rke2-etcd-restore --no-pager -o cat 2>/dev/null | grep -E 'level=(fatal|error)' | tail -n 1 | cut -c1-500)"
+[ -d "$DATA/server/db/etcd" ] || fail "the reset ended with 0 but left no etcd data in $DATA/server/db/etcd"
+mkdir -p "$DATA/server/manifests"
+cat > "$DATA/server/manifests/rke2-etcd-restore.yaml" <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rke2-etcd-restore
+  namespace: kube-system
+data:
+  id: "$ID"
+  snapshotName: "$SNAPSHOT"
+  node: "$(hostname)"
+  restoredAt: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+EOF
+chmod 600 "$DATA/server/manifests/rke2-etcd-restore.yaml"
+log "snapshot $SNAPSHOT restored; rke2-server starts with the restored data"
+`
 )
+
+// EtcdRestoreInput describes a restore of etcd on the first machine of a control plane that is rebuilt.
+type EtcdRestoreInput struct {
+	// ID identifies the restore request.
+	ID string
+	// SnapshotName is the name of the snapshot object in the S3 store.
+	SnapshotName string
+	// DataDir is the data directory of RKE2 on the node; empty means the default.
+	DataDir string
+}
 
 // ControlPlaneInput defines the context to generate a controlplane instance user data.
 type ControlPlaneInput struct {
 	BaseUserData
 	secret.Certificates
+
+	// EtcdRestore, when set on an init control plane, restores etcd from a snapshot before RKE2 starts.
+	EtcdRestore *EtcdRestoreInput
+	// EtcdRestoreCommand is derived from EtcdRestore.
+	EtcdRestoreCommand string
 }
 
 // NewInitControlPlane returns the user data string to be used on a controlplane instance.
@@ -60,6 +128,21 @@ func NewInitControlPlane(input *ControlPlaneInput) ([]byte, error) {
 	input.WriteFiles = append(input.WriteFiles, input.AsFiles()...)
 	input.WriteFiles = append(input.WriteFiles, input.ConfigFile)
 	input.SentinelFileCommand = sentinelFileCommand
+
+	if input.EtcdRestore != nil {
+		command, err := etcdRestoreCommand(input.EtcdRestore)
+		if err != nil {
+			return nil, err
+		}
+
+		input.EtcdRestoreCommand = command
+		input.WriteFiles = append(input.WriteFiles, bootstrapv1.File{
+			Path:        EtcdRestoreScriptPath,
+			Content:     etcdRestoreScript,
+			Owner:       "root:root",
+			Permissions: "0700",
+		})
+	}
 
 	var err error
 
@@ -80,4 +163,28 @@ func NewInitControlPlane(input *ControlPlaneInput) ([]byte, error) {
 	}
 
 	return userData, nil
+}
+
+// restoreArgument matches what may be passed to the restore script unquoted: request ids, snapshot names and paths.
+var restoreArgument = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,252}$`)
+
+// etcdRestoreCommand returns the command that runs the restore script. Its arguments end up in a shell command on
+// the node, so anything that is not a plain name is refused.
+func etcdRestoreCommand(input *EtcdRestoreInput) (string, error) {
+	dataDir := input.DataDir
+	if dataDir == "" {
+		dataDir = "/var/lib/rancher/rke2"
+	}
+
+	for name, value := range map[string]string{"id": input.ID, "snapshot name": input.SnapshotName} {
+		if !restoreArgument.MatchString(value) || strings.Contains(value, "/") {
+			return "", fmt.Errorf("etcd restore: %s %q is not a plain name", name, value)
+		}
+	}
+
+	if !strings.HasPrefix(dataDir, "/") || !restoreArgument.MatchString(strings.TrimPrefix(dataDir, "/")) {
+		return "", fmt.Errorf("etcd restore: data directory %q is not a plain absolute path", dataDir)
+	}
+
+	return fmt.Sprintf("%s %s %s %s", EtcdRestoreScriptPath, input.ID, input.SnapshotName, dataDir), nil
 }

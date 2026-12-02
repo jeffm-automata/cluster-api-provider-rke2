@@ -64,6 +64,20 @@ const (
 	// of the `node.kubernetes.io/exclude-from-external-load-balancers` label on control plane Nodes during Machine deletion.
 	// This label can be consumed by load balancers to stop advertising a Node.
 	LoadBalancerExclusionAnnotation = "rke2.controlplane.cluster.x-k8s.io/load-balancer-exclusion"
+
+	// EtcdRestoreAnnotation is an annotation applicable to RKE2ControlPlanes. It requests that a control plane whose
+	// machines are all lost is rebuilt from an etcd snapshot in the S3 store: the value is the json-marshalled
+	// EtcdRestoreRequest. The request is only honoured when the workload cluster is verifiably gone (see the
+	// controller), it never rebuilds a control plane that answers.
+	EtcdRestoreAnnotation = "controlplane.cluster.x-k8s.io/rke2-etcd-restore"
+
+	// EtcdRestoreStatusAnnotation is written by the controller on the RKE2ControlPlane and reports the progress of
+	// the request in EtcdRestoreAnnotation: the value is the json-marshalled EtcdRestoreStatus.
+	EtcdRestoreStatusAnnotation = "controlplane.cluster.x-k8s.io/rke2-etcd-restore-status"
+
+	// EtcdRestoreMachineAnnotation is set on the control plane Machine that restores the snapshot;
+	// its value is the id of the request.
+	EtcdRestoreMachineAnnotation = "controlplane.cluster.x-k8s.io/rke2-etcd-restore-id"
 )
 
 // RKE2ControlPlaneSpec defines the desired state of RKE2ControlPlane.
@@ -610,4 +624,62 @@ func (r *RKE2ControlPlane) SetConditions(conditions []metav1.Condition) {
 // GetDesiredVersion returns the desired version of the RKE2ControlPlane using Spec.Version field as a default field.
 func (r *RKE2ControlPlane) GetDesiredVersion() string {
 	return r.Spec.Version
+}
+
+// EtcdRestorePhase is a step of a control plane restore requested with EtcdRestoreAnnotation.
+type EtcdRestorePhase string
+
+const (
+	// EtcdRestorePhaseChecking means the controller verifies that the control plane is gone. Nothing is changed.
+	EtcdRestorePhaseChecking EtcdRestorePhase = "Checking"
+	// EtcdRestorePhaseRestoring means one new machine restores the snapshot. No existing machine is touched.
+	EtcdRestorePhaseRestoring EtcdRestorePhase = "Restoring"
+	// EtcdRestorePhaseReplacingMachines means the restored API answers and the machines from before are deleted.
+	EtcdRestorePhaseReplacingMachines EtcdRestorePhase = "ReplacingMachines"
+	// EtcdRestorePhaseCompleted means the restore is done; ordinary reconciliation scales the control plane up again.
+	EtcdRestorePhaseCompleted EtcdRestorePhase = "Completed"
+	// EtcdRestorePhaseRefused means a check failed and nothing was changed.
+	EtcdRestorePhaseRefused EtcdRestorePhase = "Refused"
+	// EtcdRestorePhaseFailed means the restore machine did not bring up the restored cluster; it was removed again.
+	EtcdRestorePhaseFailed EtcdRestorePhase = "Failed"
+)
+
+// EtcdRestoreRequest is the value of EtcdRestoreAnnotation.
+type EtcdRestoreRequest struct {
+	// ID identifies the request. A request is executed once; an ID that ended is never executed again.
+	ID string `json:"id"`
+	// SnapshotName is the name of the snapshot object in the S3 store configured in
+	// spec.serverConfig.etcd.backupConfig.s3.
+	SnapshotName string `json:"snapshotName"`
+	// ConfirmControlPlaneLost is the operator's statement that every control plane machine is lost or unusable.
+	// It replaces the evidence of the infrastructure provider and the probes of the machines' own addresses,
+	// never the check that the API server does not answer.
+	ConfirmControlPlaneLost bool `json:"confirmControlPlaneLost,omitempty"`
+	// TimeoutSeconds limits how long the new machine may take to bring up the restored cluster (default 1800).
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+}
+
+// EtcdRestoreStatus is the value of EtcdRestoreStatusAnnotation.
+type EtcdRestoreStatus struct {
+	ID           string           `json:"id"`
+	SnapshotName string           `json:"snapshotName,omitempty"`
+	Phase        EtcdRestorePhase `json:"phase"`
+	Message      string           `json:"message,omitempty"`
+	// ConfirmControlPlaneLost and TimeoutSeconds are copied from the request when it is accepted.
+	ConfirmControlPlaneLost bool  `json:"confirmControlPlaneLost,omitempty"`
+	TimeoutSeconds          int32 `json:"timeoutSeconds,omitempty"`
+	// FailedProbes counts the consecutive probes in which neither the API server nor a machine answered.
+	FailedProbes     int32        `json:"failedProbes,omitempty"`
+	FirstFailedProbe *metav1.Time `json:"firstFailedProbe,omitempty"`
+	LastProbe        *metav1.Time `json:"lastProbe,omitempty"`
+	// Machine is the Machine that restores the snapshot.
+	Machine          string       `json:"machine,omitempty"`
+	StartedAt        *metav1.Time `json:"startedAt,omitempty"`
+	RestoreStartedAt *metav1.Time `json:"restoreStartedAt,omitempty"`
+	CompletedAt      *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// Final says whether the request ended.
+func (s *EtcdRestoreStatus) Final() bool {
+	return s.Phase == EtcdRestorePhaseCompleted || s.Phase == EtcdRestorePhaseRefused || s.Phase == EtcdRestorePhaseFailed
 }

@@ -341,6 +341,19 @@ func (r *RKE2ControlPlaneReconciler) cloneConfigsAndGenerateMachine(
 	bootstrapSpec *bootstrapv1.RKE2ConfigSpec,
 	failureDomain string,
 ) error {
+	return r.cloneConfigsAndGenerateMachineWithAnnotations(ctx, cluster, rcp, bootstrapSpec, failureDomain, nil, nil)
+}
+
+// cloneConfigsAndGenerateMachineWithAnnotations is cloneConfigsAndGenerateMachine with additional annotations for
+// the RKE2Config and for the Machine it creates.
+func (r *RKE2ControlPlaneReconciler) cloneConfigsAndGenerateMachineWithAnnotations(
+	ctx context.Context,
+	cluster *clusterv1.Cluster,
+	rcp *controlplanev1.RKE2ControlPlane,
+	bootstrapSpec *bootstrapv1.RKE2ConfigSpec,
+	failureDomain string,
+	configAnnotations, machineAnnotations map[string]string,
+) error {
 	var errs []error
 
 	// Since the cloned resource should eventually have a controller ref for the Machine, we create an
@@ -377,14 +390,14 @@ func (r *RKE2ControlPlaneReconciler) cloneConfigsAndGenerateMachine(
 	}
 
 	// Clone the bootstrap configuration
-	bootstrapConfig, bootstrapRef, err := r.generateRKE2Config(ctx, rcp, cluster, bootstrapSpec)
+	bootstrapConfig, bootstrapRef, err := r.generateRKE2Config(ctx, rcp, cluster, bootstrapSpec, configAnnotations)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to generate bootstrap config: %w", err))
 	}
 
 	// Only proceed to generating the Machine if we haven't encountered an error
 	if len(errs) == 0 {
-		if err := r.createMachine(ctx, rcp, cluster, infraRef, bootstrapRef, failureDomain); err != nil {
+		if err := r.createMachine(ctx, rcp, cluster, infraRef, bootstrapRef, failureDomain, machineAnnotations); err != nil {
 			errs = append(errs, fmt.Errorf("failed to create Machine: %w", err))
 		}
 	}
@@ -422,6 +435,7 @@ func (r *RKE2ControlPlaneReconciler) generateRKE2Config(
 	rcp *controlplanev1.RKE2ControlPlane,
 	cluster *clusterv1.Cluster,
 	spec *bootstrapv1.RKE2ConfigSpec,
+	annotations map[string]string,
 ) (*bootstrapv1.RKE2Config, clusterv1.ContractVersionedObjectReference, error) {
 	// Create an owner reference without a controller reference because the owning controller is the machine controller
 	owner := metav1.OwnerReference{
@@ -436,6 +450,7 @@ func (r *RKE2ControlPlaneReconciler) generateRKE2Config(
 			Name:            names.SimpleNameGenerator.GenerateName(rcp.Name + "-"),
 			Namespace:       rcp.Namespace,
 			Labels:          rke2.ControlPlaneLabelsForCluster(cluster.Name),
+			Annotations:     annotations,
 			OwnerReferences: []metav1.OwnerReference{owner},
 		},
 		Spec: *spec,
@@ -492,10 +507,15 @@ func (r *RKE2ControlPlaneReconciler) createMachine(
 	cluster *clusterv1.Cluster,
 	infraRef, bootstrapRef clusterv1.ContractVersionedObjectReference,
 	failureDomain string,
+	extraAnnotations map[string]string,
 ) error {
 	machine, err := r.computeDesiredMachine(rcp, cluster, infraRef, bootstrapRef, failureDomain, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create Machine: failed to compute desired Machine: %w", err)
+	}
+
+	for k, v := range extraAnnotations {
+		machine.Annotations[k] = v //nolint:modernize
 	}
 
 	patchOptions := []client.PatchOption{
@@ -587,6 +607,11 @@ func (r *RKE2ControlPlaneReconciler) computeDesiredMachine(
 		// information.
 		if serverConfig, ok := existingMachine.Annotations[controlplanev1.RKE2ServerConfigurationAnnotation]; ok {
 			annotations[controlplanev1.RKE2ServerConfigurationAnnotation] = serverConfig
+		}
+
+		// The mark of the Machine that restored etcd is set on creation with this field manager; keep it.
+		if restoreID, ok := existingMachine.Annotations[controlplanev1.EtcdRestoreMachineAnnotation]; ok {
+			annotations[controlplanev1.EtcdRestoreMachineAnnotation] = restoreID
 		}
 	}
 
