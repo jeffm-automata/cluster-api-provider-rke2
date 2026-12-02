@@ -286,7 +286,7 @@ func (w *Workload) DeleteNodes(ctx context.Context, names []string) ([]string, e
 	deleted := []string{}
 
 	for _, name := range names {
-		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		node := &corev1.Node{Name: name}
 		if err := w.Delete(ctx, node); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
