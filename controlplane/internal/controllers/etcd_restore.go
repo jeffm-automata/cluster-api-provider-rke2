@@ -58,13 +58,15 @@ import (
 // The request is an annotation on the RKE2ControlPlane (controlplanev1.EtcdRestoreAnnotation); the controller
 // answers in controlplanev1.EtcdRestoreStatusAnnotation. The steps:
 //
-//	Checking           nothing is changed. The request is refused unless the control plane is verifiably gone.
-//	Restoring          ONE new Machine is created whose bootstrap restores the snapshot before RKE2 starts.
-//	                   No existing Machine is touched: a restore that does not work costs that one machine.
-//	ReplacingMachines  the restored API answers and carries the mark of this request: the Machines from before
-//	                   are deleted. Their etcd members do not exist any more (the reset leaves one member),
-//	                   so the member removal is not attempted.
-//	Completed          ordinary reconciliation scales the control plane up again with ordinary joins.
+//	Checking          nothing is changed. The request is refused unless the control plane is verifiably gone.
+//	RemovingMachines  the control plane Machines from before are deleted, without the etcd member removal and
+//	                  without drain: the etcd cluster they were members of does not exist, and the reset of the
+//	                  next step discards the member list. They go first, so that none of them (a machine that
+//	                  still runs with lost data, or one the infrastructure provider built again from the old
+//	                  bootstrap data) can join the restored cluster as a member nobody accounts for.
+//	Restoring         ONE new Machine is created whose bootstrap restores the snapshot before RKE2 starts.
+//	Completed         the restored API answers, carries the mark of this request, and the node is Ready:
+//	                  ordinary reconciliation scales the control plane up again with ordinary joins.
 
 const (
 	// etcdRestoreMinFailedProbes and etcdRestoreMinObservation: the control plane counts as not answering only
@@ -173,8 +175,8 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreProbe(ctx context.Context, contr
 }
 
 // etcdRestoreRequested says whether a restore has to be looked at in this reconcile, and returns its status.
-// A request that ended is not looked at again; a restore that has created its machine goes on even if the request
-// annotation is removed meanwhile.
+// A request that ended is not looked at again; a restore that has started to delete machines goes on even if the
+// request annotation is removed meanwhile.
 func etcdRestoreRequested(rcp *controlplanev1.RKE2ControlPlane, now time.Time) (*controlplanev1.EtcdRestoreStatus, bool) {
 	status := &controlplanev1.EtcdRestoreStatus{}
 
@@ -184,7 +186,7 @@ func etcdRestoreRequested(rcp *controlplanev1.RKE2ControlPlane, now time.Time) (
 		}
 	}
 
-	running := status.Phase == controlplanev1.EtcdRestorePhaseRestoring || status.Phase == controlplanev1.EtcdRestorePhaseReplacingMachines
+	running := status.Phase == controlplanev1.EtcdRestorePhaseRemovingMachines || status.Phase == controlplanev1.EtcdRestorePhaseRestoring
 
 	value, requested := rcp.Annotations[controlplanev1.EtcdRestoreAnnotation]
 	if !requested {
@@ -292,10 +294,10 @@ func (r *RKE2ControlPlaneReconciler) reconcileEtcdRestore(
 	switch status.Phase {
 	case controlplanev1.EtcdRestorePhaseChecking:
 		res, err = r.etcdRestoreCheck(ctx, controlPlane, status, now)
+	case controlplanev1.EtcdRestorePhaseRemovingMachines:
+		res, err = r.etcdRestoreRemoveMachines(ctx, controlPlane, status, now)
 	case controlplanev1.EtcdRestorePhaseRestoring:
 		res, err = r.etcdRestoreRestore(ctx, controlPlane, status, now)
-	case controlplanev1.EtcdRestorePhaseReplacingMachines:
-		res, err = r.etcdRestoreReplaceMachines(ctx, controlPlane, status, now)
 	case controlplanev1.EtcdRestorePhaseCompleted, controlplanev1.EtcdRestorePhaseRefused, controlplanev1.EtcdRestorePhaseFailed:
 	}
 
@@ -480,9 +482,9 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreCheck(
 		evidence = fmt.Sprintf("the loss of the control plane was confirmed in the request (%d machines are not reported as gone)", len(present))
 	}
 
-	status.Phase = controlplanev1.EtcdRestorePhaseRestoring
-	status.RestoreStartedAt = new(metav1.NewTime(now))
-	status.Message = fmt.Sprintf("the API server did not answer in %d probes over %s and %s; a new machine restores snapshot %s",
+	status.Phase = controlplanev1.EtcdRestorePhaseRemovingMachines
+	status.Message = fmt.Sprintf("the API server did not answer in %d probes over %s and %s; "+
+		"the control plane machines from before are deleted, then a new machine restores snapshot %s",
 		status.FailedProbes, observed.Round(time.Second), evidence, status.SnapshotName)
 
 	return ctrl.Result{Requeue: true}, nil
@@ -513,6 +515,51 @@ func etcdRestoreMachine(machines collections.Machines, id string) *clusterv1.Mac
 	return nil
 }
 
+// etcdRestoreRemoveMachines deletes the control plane machines from before the restore. The first deletion is the
+// point of no return, so the API server is asked one last time before it.
+func (r *RKE2ControlPlaneReconciler) etcdRestoreRemoveMachines(
+	ctx context.Context,
+	controlPlane *rke2.ControlPlane,
+	status *controlplanev1.EtcdRestoreStatus,
+	now time.Time,
+) (ctrl.Result, error) {
+	machines := controlPlane.Machines.SortedByCreationTimestamp()
+
+	if controlPlane.Machines.Filter(collections.HasDeletionTimestamp).Len() == 0 && len(machines) > 0 {
+		if probe := r.etcdRestoreProbe(ctx, controlPlane); probe.APIServerAnswers {
+			etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseRefused, now,
+				"the API server of the cluster answers again at %s: a control plane that answers is never rebuilt. Nothing was changed.",
+				controlPlane.Cluster.Spec.ControlPlaneEndpoint.String())
+
+			return ctrl.Result{}, nil
+		}
+	}
+
+	remaining := make([]string, 0, len(machines))
+
+	for _, machine := range machines {
+		// Every control plane machine that exists now is from before the restore (or the restore machine of an
+		// earlier request that failed): nothing creates control plane machines while a restore runs.
+		if err := r.etcdRestoreDeleteMachine(ctx, machine); err != nil {
+			return ctrl.Result{}, fmt.Errorf("etcd restore: %w", err)
+		}
+
+		remaining = append(remaining, machine.Name)
+	}
+
+	if len(remaining) > 0 {
+		status.Message = "the control plane is gone; waiting for the machines from before to be deleted: " + strings.Join(remaining, ", ")
+
+		return ctrl.Result{RequeueAfter: etcdRestoreRequeue}, nil
+	}
+
+	status.Phase = controlplanev1.EtcdRestorePhaseRestoring
+	status.RestoreStartedAt = new(metav1.NewTime(now))
+	status.Message = "no control plane machine from before is left; a new machine restores snapshot " + status.SnapshotName
+
+	return ctrl.Result{Requeue: true}, nil
+}
+
 // etcdRestoreRestore creates the one machine that restores the snapshot and waits for the restored cluster.
 func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 	ctx context.Context,
@@ -533,13 +580,10 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 	machine := etcdRestoreMachine(ownedMachines, status.ID)
 
 	if machine == nil && status.Machine == "" {
-		// The last look before anything is created.
-		if probe := r.etcdRestoreProbe(ctx, controlPlane); probe.APIServerAnswers {
-			etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseRefused, now,
-				"the API server of the cluster answers again at %s: a control plane that answers is never rebuilt. Nothing was changed.",
-				cluster.Spec.ControlPlaneEndpoint.String())
-
-			return ctrl.Result{}, nil
+		if len(ownedMachines) > 0 {
+			// Cannot happen while this controller is the only one that creates control plane machines.
+			return ctrl.Result{}, fmt.Errorf("etcd restore: %d control plane machines exist before the restore machine was created: %s",
+				len(ownedMachines), strings.Join(ownedMachines.Names(), ", "))
 		}
 
 		restore, err := json.Marshal(bootstrapv1.EtcdRestoreBootstrap{ID: status.ID, SnapshotName: status.SnapshotName})
@@ -569,8 +613,7 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 			status.Machine = machine.Name
 		}
 
-		status.Message = fmt.Sprintf("machine %s restores snapshot %s before RKE2 starts; no existing machine is touched",
-			status.Machine, status.SnapshotName)
+		status.Message = fmt.Sprintf("machine %s restores snapshot %s before RKE2 starts", status.Machine, status.SnapshotName)
 
 		return ctrl.Result{RequeueAfter: etcdRestoreRequeue}, nil
 	}
@@ -578,7 +621,7 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 	if machine == nil {
 		// The restore machine was deleted by somebody else.
 		etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseFailed, now,
-			"the restore machine %s does not exist any more; the machines from before were not touched", status.Machine)
+			"the restore machine %s does not exist any more; the control plane has no machine. Request the restore again", status.Machine)
 
 		return ctrl.Result{}, nil
 	}
@@ -611,9 +654,17 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 		case !conditions.IsTrue(machine, clusterv1.MachineNodeReadyCondition):
 			waitingFor = "etcd is restored; the node of the restore machine is not Ready yet"
 		default:
-			status.Phase = controlplanev1.EtcdRestorePhaseReplacingMachines
-			status.Message = fmt.Sprintf("snapshot %s is restored on machine %s and its node is Ready; the machines from before are deleted",
-				status.SnapshotName, machine.Name)
+			note := ""
+			if method := rcp.Spec.RegistrationMethod; method != controlplanev1.RegistrationMethodControlPlaneEndpoint &&
+				method != controlplanev1.RegistrationMethodAddress {
+				note = " Agents registered with a machine address of the lost control plane (registrationMethod is not " +
+					"control-plane-endpoint or address): roll out the worker machines so that they find the new servers."
+			}
+
+			etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseCompleted, now,
+				"snapshot %s was restored on machine %s and its node is Ready; "+
+					"the control plane is scaled up to its replicas by ordinary joins.%s",
+				status.SnapshotName, machine.Name, note)
 
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -621,7 +672,8 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 
 	if !machine.DeletionTimestamp.IsZero() {
 		etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseFailed, now,
-			"the restore machine %s is being deleted before the restored cluster came up; the machines from before were not touched", machine.Name)
+			"the restore machine %s is being deleted before the restored cluster came up; the control plane has no machine. "+
+				"Request the restore again", machine.Name)
 
 		return ctrl.Result{}, nil
 	}
@@ -634,8 +686,9 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 		}
 
 		etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseFailed, now,
-			"machine %s did not bring up the restored cluster within %s (%s). It was deleted; the machines from before were not touched. "+
-				"The reason is in the journal of that machine (unit rke2-etcd-restore): typically the bucket has no object %s or cannot be reached",
+			"machine %s did not bring up the restored cluster within %s (%s). It was deleted; the control plane has no machine now. "+
+				"The reason is in the journal of that machine (unit rke2-etcd-restore): typically the bucket has no object %s "+
+				"or cannot be reached. Request the restore again (another id) when that is corrected",
 			machine.Name, timeout, waitingFor, status.SnapshotName)
 
 		return ctrl.Result{}, nil
@@ -648,8 +701,8 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 }
 
 // etcdRestoreDeleteMachine deletes a control plane Machine without the etcd member removal and without drain: used
-// for machines whose etcd member cannot exist (the machines from before a reset, or a restore machine that never
-// came up).
+// for machines of a control plane that is gone (there is no etcd cluster to remove a member from, and the reset
+// discards the member list), and for a restore machine that never came up.
 func (r *RKE2ControlPlaneReconciler) etcdRestoreDeleteMachine(ctx context.Context, machine *clusterv1.Machine) error {
 	_, preTerminate := machine.Annotations[controlplanev1.PreTerminateHookCleanupAnnotation]
 	_, preDrain := machine.Annotations[controlplanev1.PreDrainLoadbalancerExclusionAnnotation]
@@ -684,49 +737,4 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreDeleteMachine(ctx context.Contex
 	}
 
 	return nil
-}
-
-// etcdRestoreReplaceMachines deletes the control plane machines from before the restore.
-func (r *RKE2ControlPlaneReconciler) etcdRestoreReplaceMachines(
-	ctx context.Context,
-	controlPlane *rke2.ControlPlane,
-	status *controlplanev1.EtcdRestoreStatus,
-	now time.Time,
-) (ctrl.Result, error) {
-	var remaining []string
-
-	for _, machine := range controlPlane.Machines.SortedByCreationTimestamp() {
-		if machine.Annotations[controlplanev1.EtcdRestoreMachineAnnotation] == status.ID {
-			continue
-		}
-
-		// Only machines from before the restore: nothing else can exist, because nothing else creates control plane
-		// machines while a restore runs.
-		if err := r.etcdRestoreDeleteMachine(ctx, machine); err != nil {
-			return ctrl.Result{}, fmt.Errorf("etcd restore: %w", err)
-		}
-
-		remaining = append(remaining, machine.Name)
-	}
-
-	if len(remaining) > 0 {
-		status.Message = fmt.Sprintf("snapshot %s is restored on machine %s; waiting for the machines from before to be deleted: %s",
-			status.SnapshotName, status.Machine, strings.Join(remaining, ", "))
-
-		return ctrl.Result{RequeueAfter: etcdRestoreRequeue}, nil
-	}
-
-	note := ""
-	if method := controlPlane.RCP.Spec.RegistrationMethod; method != controlplanev1.RegistrationMethodControlPlaneEndpoint &&
-		method != controlplanev1.RegistrationMethodAddress {
-		note = " Agents registered with a machine address of the lost control plane (registrationMethod is not control-plane-endpoint or address): " +
-			"roll out the worker machines so that they find the new servers."
-	}
-
-	etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseCompleted, now,
-		"snapshot %s was restored on machine %s and the machines from before are deleted; "+
-			"the control plane is scaled up to its replicas by ordinary joins.%s",
-		status.SnapshotName, status.Machine, note)
-
-	return ctrl.Result{Requeue: true}, nil
 }

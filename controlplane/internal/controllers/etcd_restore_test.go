@@ -389,7 +389,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 
 		now = now.Add(2 * time.Minute)
 		Expect(reconcile()).To(BeTrue())
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
 		expectNothingTouched()
 	})
 
@@ -405,7 +405,8 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		request("r2", true)
 		observe()
 		Expect(status().ID).To(Equal("r2"))
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
+		expectNothingTouched()
 	})
 
 	It("refuses when the infrastructure still reports a machine, unless the loss is confirmed", func() {
@@ -426,7 +427,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 
 		request("r2", true)
 		observe()
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
 		Expect(status().Message).To(ContainSubstring("confirmed"))
 		expectNothingTouched()
 	})
@@ -468,10 +469,10 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		expectNothingTouched()
 	})
 
-	It("does not create a machine when the API server answers at the last look", func() {
+	It("deletes no machine when the API server answers at the last look", func() {
 		request("r1", false)
 		observe()
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
 
 		probe.APIServerAnswers = true
 		Expect(reconcile()).To(BeFalse())
@@ -479,25 +480,60 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		expectNothingTouched()
 	})
 
-	restoreMachine := func() *clusterv1.Machine {
+	restoreMachine := func(id string) *clusterv1.Machine {
+		return etcdRestoreMachine(ownedMachines(), id)
+	}
+
+	// removeMachines runs a request through the guard and the deletion of the machines from before.
+	removeMachines := func(id string) {
+		request(id, false)
+		observe()
+		Expect(status().ID).To(Equal(id))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
+
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
+
 		for _, machine := range ownedMachines() {
-			if machine.Annotations[controlplanev1.EtcdRestoreMachineAnnotation] != "" {
-				return machine
-			}
+			Expect(machine.DeletionTimestamp.IsZero()).To(BeFalse(), "machine %s", machine.Name)
+			// Nothing may wait for an etcd member removal or a drain in a cluster that is gone.
+			Expect(machine.Annotations).ToNot(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation))
+			Expect(machine.Annotations).ToNot(HaveKey(controlplanev1.PreDrainLoadbalancerExclusionAnnotation))
+			Expect(machine.Annotations).To(HaveKeyWithValue(clusterv1.ExcludeNodeDrainingAnnotation, "true"))
+			Expect(machine.Annotations).To(HaveKeyWithValue(clusterv1.ExcludeWaitForNodeVolumeDetachAnnotation, "true"))
 		}
 
-		return nil
+		By("creating nothing while a machine from before still exists")
+		now = now.Add(time.Minute)
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
+		Expect(restoreMachine(id)).To(BeNil())
+
+		configs := &bootstrapv1.RKE2ConfigList{}
+		Expect(cl.List(ctx, configs, client.InNamespace(ns.Name))).To(Succeed())
+
+		for _, config := range configs.Items {
+			Expect(config.Annotations[bootstrapv1.EtcdRestoreAnnotation]).ToNot(ContainSubstring(`"id":"` + id + `"`))
+		}
+
+		for _, machine := range ownedMachines() {
+			machine.Finalizers = nil
+			Expect(cl.Update(ctx, machine)).To(Succeed())
+		}
+
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		Expect(ownedMachines()).To(BeEmpty())
 	}
 
 	startRestore := func(id string) *clusterv1.Machine {
-		request(id, false)
-		observe()
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
+		removeMachines(id)
 		Expect(reconcile()).To(BeTrue())
 
-		machine := restoreMachine()
+		machine := restoreMachine(id)
 		Expect(machine).ToNot(BeNil())
 		Expect(status().Machine).To(Equal(machine.Name))
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
 
 		// The Machine controller of Cluster API is not running here; keep the machine like it would.
 		machine.Finalizers = []string{finalizer}
@@ -506,10 +542,24 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		return machine
 	}
 
-	It("creates exactly one machine that restores the snapshot and touches no other", func() {
+	It("goes on deleting when the request annotation is removed after the first deletion", func() {
+		request("r1", false)
+		observe()
+		Expect(reconcile()).To(BeTrue())
+
+		delete(rcp.Annotations, controlplanev1.EtcdRestoreAnnotation)
+		// From here on the API server is not asked any more: with machines deleted nothing of the old cluster can answer.
+		probe.APIServerAnswers = true
+
+		Expect(reconcile()).To(BeTrue())
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRemovingMachines))
+	})
+
+	It("deletes the machines from before first, then creates exactly one machine that restores the snapshot", func() {
 		machine := startRestore("r1")
 
 		Expect(machine.Annotations[controlplanev1.EtcdRestoreMachineAnnotation]).To(Equal("r1"))
+		Expect(machine.Annotations).To(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation), "the new machine is an ordinary control plane machine")
 		Expect(machine.Spec.InfrastructureRef.Kind).To(Equal(builder.GenericInfrastructureMachineKind))
 
 		config := &bootstrapv1.RKE2Config{}
@@ -525,17 +575,10 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 			Expect(reconcile()).To(BeTrue())
 		}
 
-		Expect(ownedMachines()).To(HaveLen(4))
+		Expect(ownedMachines()).To(HaveLen(1))
 		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
 
-		for _, old := range machines {
-			current := &clusterv1.Machine{}
-			Expect(cl.Get(ctx, client.ObjectKeyFromObject(old), current)).To(Succeed())
-			Expect(current.DeletionTimestamp.IsZero()).To(BeTrue())
-			Expect(current.Annotations).To(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation))
-		}
-
-		By("going on when the request annotation is removed after the machine exists")
+		By("going on when the request annotation is removed")
 		delete(rcp.Annotations, controlplanev1.EtcdRestoreAnnotation)
 		Expect(reconcile()).To(BeTrue())
 		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
@@ -546,7 +589,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		Expect(updated.Annotations[controlplanev1.EtcdRestoreMachineAnnotation]).To(Equal("r1"))
 	})
 
-	It("fails after the time limit, removes only the restore machine, and never repeats the request", func() {
+	It("fails after the time limit, removes the restore machine, never repeats the request, and takes a new one", func() {
 		machine := startRestore("r1")
 
 		By("an API server that answers without the mark of this request is not the restored cluster")
@@ -563,7 +606,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 
 		st := status()
 		Expect(st.Phase).To(Equal(controlplanev1.EtcdRestorePhaseFailed))
-		Expect(st.Message).To(ContainSubstring("were not touched"))
+		Expect(st.Message).To(ContainSubstring("Request the restore again"))
 
 		current := &clusterv1.Machine{}
 		Expect(cl.Get(ctx, client.ObjectKeyFromObject(machine), current)).To(Succeed())
@@ -571,19 +614,26 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		Expect(current.Annotations).ToNot(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation))
 		Expect(current.Annotations).To(HaveKeyWithValue(clusterv1.ExcludeNodeDrainingAnnotation, "true"))
 
-		for _, old := range machines {
-			Expect(cl.Get(ctx, client.ObjectKeyFromObject(old), current)).To(Succeed())
-			Expect(current.DeletionTimestamp.IsZero()).To(BeTrue(), "machine %s from before must stay", old.Name)
-			Expect(current.Annotations).To(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation))
-		}
-
 		before := probes
 		Expect(reconcile()).To(BeFalse(), "a request that ended hands over to ordinary reconciliation")
 		Expect(probes).To(Equal(before))
 		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseFailed))
+
+		By("a new request restores again: the failed restore machine is removed like a machine from before")
+		probe = EtcdRestoreProbeResult{}
+		r.etcdRestoreProber = func(context.Context, clusterv1.APIEndpoint, map[string][]string) EtcdRestoreProbeResult {
+			probes++
+
+			return probe
+		}
+
+		second := startRestore("r2")
+		Expect(second.Name).ToNot(Equal(machine.Name))
+		Expect(second.Annotations[controlplanev1.EtcdRestoreMachineAnnotation]).To(Equal("r2"))
+		Expect(ownedMachines()).To(HaveLen(1))
 	})
 
-	It("deletes the machines from before only when the restored cluster carries the mark and its node is Ready", func() {
+	It("completes only when the restored cluster carries the mark of the request and its node is Ready", func() {
 		machine := startRestore("r1")
 
 		mgmt.unreachable = false
@@ -597,13 +647,8 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		machine.Status.NodeRef = clusterv1.MachineNodeReference{Name: "restored-node"}
 		Expect(cl.Status().Update(ctx, machine)).To(Succeed())
 		Expect(reconcile()).To(BeTrue())
+		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
 		Expect(status().Message).To(ContainSubstring("not Ready yet"))
-
-		for _, old := range machines {
-			current := &clusterv1.Machine{}
-			Expect(cl.Get(ctx, client.ObjectKeyFromObject(old), current)).To(Succeed())
-			Expect(current.DeletionTimestamp.IsZero()).To(BeTrue())
-		}
 
 		machine.Status.Conditions = []metav1.Condition{{
 			Type: clusterv1.MachineNodeReadyCondition, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now(),
@@ -611,33 +656,15 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		Expect(cl.Status().Update(ctx, machine)).To(Succeed())
 
 		Expect(reconcile()).To(BeTrue())
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseReplacingMachines))
 
-		Expect(reconcile()).To(BeTrue())
-		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseReplacingMachines))
-
-		By("deleting the machines from before without the etcd member removal and without drain")
-		for _, old := range machines {
-			current := &clusterv1.Machine{}
-			Expect(cl.Get(ctx, client.ObjectKeyFromObject(old), current)).To(Succeed())
-			Expect(current.DeletionTimestamp.IsZero()).To(BeFalse(), "machine %s", old.Name)
-			Expect(current.Annotations).ToNot(HaveKey(controlplanev1.PreTerminateHookCleanupAnnotation))
-			Expect(current.Annotations).To(HaveKeyWithValue(clusterv1.ExcludeNodeDrainingAnnotation, "true"))
-			Expect(current.Annotations).To(HaveKeyWithValue(clusterv1.ExcludeWaitForNodeVolumeDetachAnnotation, "true"))
-
-			current.Finalizers = nil
-			Expect(cl.Update(ctx, current)).To(Succeed())
-		}
+		st := status()
+		Expect(st.Phase).To(Equal(controlplanev1.EtcdRestorePhaseCompleted))
+		Expect(st.CompletedAt).ToNot(BeNil())
+		Expect(st.Machine).To(Equal(machine.Name))
 
 		current := &clusterv1.Machine{}
 		Expect(cl.Get(ctx, client.ObjectKeyFromObject(machine), current)).To(Succeed())
 		Expect(current.DeletionTimestamp.IsZero()).To(BeTrue(), "the restore machine stays")
-
-		Expect(reconcile()).To(BeTrue())
-		st := status()
-		Expect(st.Phase).To(Equal(controlplanev1.EtcdRestorePhaseCompleted))
-		Expect(st.CompletedAt).ToNot(BeNil())
-		Expect(ownedMachines()).To(HaveLen(1))
 
 		By("handing over to ordinary reconciliation and never running the same request again")
 		mgmt.unreachable = true
