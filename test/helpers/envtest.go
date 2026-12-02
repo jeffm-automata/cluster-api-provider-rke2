@@ -118,6 +118,7 @@ func NewTestEnvironmentConfiguration(crdDirectoryPaths []string) *TestEnvironmen
 			CRDDirectoryPaths:     resolvedCrdDirectoryPaths,
 			CRDs: []*apiextensionsv1.CustomResourceDefinition{
 				builder.GenericInfrastructureMachineCRD.DeepCopy(),
+				builder.GenericInfrastructureMachineTemplateCRD.DeepCopy(),
 			},
 		},
 	}

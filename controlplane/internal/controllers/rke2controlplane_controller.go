@@ -115,6 +115,11 @@ type RKE2ControlPlaneReconciler struct {
 	recorder                  record.EventRecorder
 	controller                controller.Controller
 	ssaCache                  ssa.Cache
+
+	// etcdRestoreProber probes a control plane for which a restore is requested; nil means the default prober.
+	etcdRestoreProber EtcdRestoreProber
+	// etcdRestoreClock is the clock of a restore; nil means time.Now.
+	etcdRestoreClock func() time.Time
 }
 
 //nolint:lll
@@ -484,6 +489,13 @@ func (r *RKE2ControlPlaneReconciler) reconcileNormal(
 
 	if err := r.syncMachines(ctx, controlPlane); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to sync Machines: %w", err)
+	}
+
+	// A requested restore of a control plane that lost every machine is handled before anything below reads the
+	// workload cluster: that cluster does not exist any more. A request for a control plane that answers is
+	// refused there and reconciliation goes on as usual.
+	if result, done, err := r.reconcileEtcdRestore(ctx, controlPlane); done {
+		return result, err
 	}
 
 	// Updates conditions reporting the status of static pods and the status of the etcd cluster.

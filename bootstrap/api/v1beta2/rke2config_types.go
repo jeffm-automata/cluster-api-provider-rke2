@@ -33,6 +33,26 @@ const (
 	Ignition Format = "ignition"
 )
 
+const (
+	// EtcdRestoreAnnotation on the RKE2Config of a control plane Machine makes the bootstrap provider generate an
+	// init configuration that restores etcd from a snapshot in the S3 store before RKE2 starts for the first time,
+	// although the Cluster is already initialized. The value is the json-marshalled EtcdRestoreBootstrap. It is set
+	// by the control plane provider only (see controlplanev1.EtcdRestoreAnnotation).
+	EtcdRestoreAnnotation = "bootstrap.cluster.x-k8s.io/rke2-etcd-restore"
+
+	// EtcdRestoreMarkerName is the name of the ConfigMap in kube-system of the workload cluster that the node writes
+	// after a successful restore; its key "id" carries the id of the request.
+	EtcdRestoreMarkerName = "rke2-etcd-restore"
+)
+
+// EtcdRestoreBootstrap is the value of EtcdRestoreAnnotation.
+type EtcdRestoreBootstrap struct {
+	// ID identifies the restore request.
+	ID string `json:"id"`
+	// SnapshotName is the name of the snapshot object in the S3 store.
+	SnapshotName string `json:"snapshotName"`
+}
+
 // RKE2ConfigSpec defines the desired state of RKE2Config.
 type RKE2ConfigSpec struct {
 	// Files specifies extra files to be passed to user_data upon creation.
