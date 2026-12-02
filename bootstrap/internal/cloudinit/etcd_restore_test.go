@@ -20,7 +20,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -33,7 +35,7 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 	It("restores between enabling and starting rke2-server and ships the script", func() {
 		data, err := NewInitControlPlane(&ControlPlaneInput{
 			BaseUserData: BaseUserData{AirGapped: true, PreRKE2Commands: []string{"echo pre"}, PostRKE2Commands: []string{"echo post"}},
-			EtcdRestore:  &EtcdRestoreInput{ID: "r1", SnapshotName: snapshot},
+			EtcdRestore:  &EtcdRestoreInput{ID: "r1", SnapshotName: snapshot, NotAfter: time.Unix(1796230000, 0)},
 		})
 		Expect(err).ToNot(HaveOccurred())
 
@@ -57,7 +59,7 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 			return -1
 		}
 
-		restore := index(EtcdRestoreScriptPath + " r1 " + snapshot + " /var/lib/rancher/rke2")
+		restore := index(EtcdRestoreScriptPath + " r1 " + snapshot + " /var/lib/rancher/rke2 1796230000")
 		Expect(restore).To(BeNumerically(">", 0), "runcmd: %v", parsed.RunCmd)
 		Expect(index("systemctl enable rke2-server.service")).To(Equal(restore - 1))
 		Expect(index("systemctl start rke2-server.service")).To(Equal(restore + 1))
@@ -86,7 +88,7 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 			EtcdRestore: &EtcdRestoreInput{ID: "r1", SnapshotName: snapshot, DataDir: "/data/rke2"},
 		})
 		Expect(err).ToNot(HaveOccurred())
-		Expect(string(data)).To(ContainSubstring(EtcdRestoreScriptPath + " r1 " + snapshot + " /data/rke2"))
+		Expect(string(data)).To(ContainSubstring(EtcdRestoreScriptPath+" r1 "+snapshot+" /data/rke2 0\""), "no limit is 0")
 	})
 
 	It("leaves an ordinary init control plane as it was", func() {
@@ -111,7 +113,7 @@ var _ = Describe("Init control plane that restores etcd from a snapshot", func()
 	)
 
 	Context("the script on a node", func() {
-		var dir, data, bin, calls string
+		var dir, data, bin, calls, notAfter string
 
 		// run executes the script with stand-ins for systemctl, systemd-run and journalctl.
 		// resetExit is what the stand-in of `rke2 server --cluster-reset` ends with; with createEtcd it leaves etcd data.
@@ -137,7 +139,7 @@ case "$1" in show) echo "{ path=`+filepath.Join(bin, "rke2")+` ; argv[]=rke2 ser
 `+create+`
 exit `+resetExit)
 
-			cmd := exec.Command("/bin/sh", script, "r1", snapshot, data) //nolint:gosec
+			cmd := exec.Command("/bin/sh", script, "r1", snapshot, data, notAfter) //nolint:gosec
 			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 			out, err := cmd.CombinedOutput()
 
@@ -160,6 +162,7 @@ exit `+resetExit)
 			}
 
 			dir = GinkgoT().TempDir()
+			notAfter = strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
 			data = filepath.Join(dir, "rke2")
 			bin = filepath.Join(dir, "bin")
 			calls = filepath.Join(dir, "calls")
@@ -211,6 +214,34 @@ exit `+resetExit)
 			Expect(code).To(Equal(1), log)
 			Expect(log).To(ContainSubstring("systemctl mask rke2-server.service"))
 			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
+		})
+
+		It("restores nothing after the time limit of the request, and keeps rke2-server from starting", func() {
+			// A machine that the infrastructure provider built again from the bootstrap data of an old restore.
+			notAfter = strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)
+
+			code, log := run("0", true)
+			Expect(code).To(Equal(1), log)
+			Expect(log).To(ContainSubstring("expired"))
+			Expect(log).To(ContainSubstring("systemctl mask rke2-server.service"))
+			Expect(log).ToNot(ContainSubstring("systemd-run"))
+			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).ToNot(BeAnExistingFile())
+		})
+
+		It("restores without a time limit when none is given", func() {
+			notAfter = "0"
+
+			code, log := run("0", true)
+			Expect(code).To(BeZero(), log)
+			Expect(filepath.Join(data, "server", "manifests", "rke2-etcd-restore.yaml")).To(BeAnExistingFile())
+		})
+
+		It("refuses a time limit that is not a number", func() {
+			notAfter = "soon"
+
+			code, log := run("0", true)
+			Expect(code).To(Equal(1), log)
+			Expect(log).ToNot(ContainSubstring("systemd-run"))
 		})
 
 		It("restores nothing on a node that already has etcd data", func() {

@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -79,6 +80,8 @@ const (
 	etcdRestoreProbeInterval = 30 * time.Second
 	// etcdRestoreDefaultTimeout limits the time the restore machine may take to bring up the restored cluster.
 	etcdRestoreDefaultTimeout = 30 * time.Minute
+	// etcdRestoreNodeMargin is how much longer than the timeout the node may still start the restore.
+	etcdRestoreNodeMargin = 5 * time.Minute
 	// etcdRestoreRequeue is how often a running restore is looked at.
 	etcdRestoreRequeue = 20 * time.Second
 	// etcdRestoreProbeTimeout limits a single connection attempt of a probe.
@@ -104,46 +107,71 @@ type EtcdRestoreProber func(ctx context.Context, endpoint clusterv1.APIEndpoint,
 
 // defaultEtcdRestoreProber is the prober used outside of tests. It needs no credentials: an API server that
 // answers anything at all (also 401) is alive, and so is a machine that accepts a TCP connection on 6443 or 9345.
+// Everything is asked at the same time, so that a probe of machines that are gone takes one timeout, not one each.
 func defaultEtcdRestoreProber(ctx context.Context, endpoint clusterv1.APIEndpoint, machineAddresses map[string][]string) EtcdRestoreProbeResult {
-	result := EtcdRestoreProbeResult{}
+	ctx, cancel := context.WithTimeout(ctx, etcdRestoreProbeTimeout)
+	defer cancel()
 
-	httpClient := &http.Client{
-		Timeout: etcdRestoreProbeTimeout,
-		Transport: &http.Transport{
-			// The probe only asks whether something answers; it sends no credentials and trusts no answer.
-			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
-			DisableKeepAlives: true,
-		},
-	}
+	var (
+		result EtcdRestoreProbeResult
+		lock   sync.Mutex
+		wait   sync.WaitGroup
+	)
 
-	url := "https://" + net.JoinHostPort(endpoint.Host, strconv.Itoa(int(endpoint.Port))) + "/version"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err == nil {
-		if resp, err := httpClient.Do(req); err == nil {
-			_ = resp.Body.Close()
-			result.APIServerAnswers = true
+	wait.Go(func() {
+		httpClient := &http.Client{
+			Transport: &http.Transport{
+				// The probe only asks whether something answers; it sends no credentials and trusts no answer.
+				TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+				DisableKeepAlives: true,
+			},
 		}
-	}
 
-	dialer := &net.Dialer{Timeout: etcdRestoreProbeTimeout}
+		url := "https://" + net.JoinHostPort(endpoint.Host, strconv.Itoa(int(endpoint.Port))) + "/version"
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return
+		}
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return
+		}
+
+		_ = resp.Body.Close()
+
+		lock.Lock()
+		defer lock.Unlock()
+
+		result.APIServerAnswers = true
+	})
+
+	dialer := &net.Dialer{}
 
 	for machine, addresses := range machineAddresses {
-	addresses:
 		for _, address := range addresses {
 			for _, port := range []int{rke2APIServerPort, rke2SupervisorPort} {
-				conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address, strconv.Itoa(port)))
-				if err == nil {
+				wait.Go(func() {
+					conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address, strconv.Itoa(port)))
+					if err != nil {
+						return
+					}
+
 					_ = conn.Close()
 
-					result.MachinesAnswering = append(result.MachinesAnswering, machine)
+					lock.Lock()
+					defer lock.Unlock()
 
-					break addresses
-				}
+					if !slices.Contains(result.MachinesAnswering, machine) {
+						result.MachinesAnswering = append(result.MachinesAnswering, machine)
+					}
+				})
 			}
 		}
 	}
 
+	wait.Wait()
 	sort.Strings(result.MachinesAnswering)
 
 	return result
@@ -258,6 +286,37 @@ func setEtcdRestoreStatus(rcp *controlplanev1.RKE2ControlPlane, status *controlp
 	rcp.Annotations[controlplanev1.EtcdRestoreStatusAnnotation] = string(value)
 }
 
+// etcdRestoreRefresh replaces the two restore annotations of the object of this reconcile by what the API server
+// holds now. The state of a restore lives in the status annotation; the object of a reconcile comes from a cache,
+// and a reconcile that follows a write of that annotation at once would go on from the state before the write.
+func (r *RKE2ControlPlaneReconciler) etcdRestoreRefresh(ctx context.Context, rcp *controlplanev1.RKE2ControlPlane) error {
+	if r.etcdRestoreReader == nil {
+		return nil
+	}
+
+	_, requested := rcp.Annotations[controlplanev1.EtcdRestoreAnnotation]
+	_, answered := rcp.Annotations[controlplanev1.EtcdRestoreStatusAnnotation]
+
+	if !requested && !answered {
+		return nil
+	}
+
+	current := &controlplanev1.RKE2ControlPlane{}
+	if err := r.etcdRestoreReader.Get(ctx, client.ObjectKeyFromObject(rcp), current); err != nil {
+		return fmt.Errorf("etcd restore: reading the RKE2ControlPlane without the cache: %w", err)
+	}
+
+	for _, key := range []string{controlplanev1.EtcdRestoreAnnotation, controlplanev1.EtcdRestoreStatusAnnotation} {
+		if value, ok := current.Annotations[key]; ok {
+			rcp.Annotations[key] = value
+		} else {
+			delete(rcp.Annotations, key)
+		}
+	}
+
+	return nil
+}
+
 // reconcileEtcdRestore runs a requested restore. It returns done=false when ordinary reconciliation has to go on
 // (no request, or the request was refused in this call); done is true whenever an error is returned.
 func (r *RKE2ControlPlaneReconciler) reconcileEtcdRestore(
@@ -265,6 +324,11 @@ func (r *RKE2ControlPlaneReconciler) reconcileEtcdRestore(
 	controlPlane *rke2.ControlPlane,
 ) (res ctrl.Result, done bool, err error) {
 	rcp := controlPlane.RCP
+
+	if err := r.etcdRestoreRefresh(ctx, rcp); err != nil {
+		return ctrl.Result{}, true, err
+	}
+
 	now := r.etcdRestoreNow()
 
 	status, active := etcdRestoreRequested(rcp, now)
@@ -427,7 +491,8 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreCheck(
 	}
 
 	probe := r.etcdRestoreProbe(ctx, controlPlane)
-	status.LastProbe = new(metav1.NewTime(now))
+	// The interval counts from the end of a probe.
+	status.LastProbe = new(metav1.NewTime(r.etcdRestoreNow()))
 
 	if probe.APIServerAnswers {
 		etcdRestoreEndf(status, controlplanev1.EtcdRestorePhaseRefused, now,
@@ -621,7 +686,18 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 				len(ownedMachines), strings.Join(ownedMachines.Names(), ", "))
 		}
 
-		restore, err := json.Marshal(bootstrapv1.EtcdRestoreBootstrap{ID: status.ID, SnapshotName: status.SnapshotName})
+		// The node restores only until this controller has given up on it: the bootstrap data stays as long as the
+		// Machine, and a machine that is started again from it later must not restore the old snapshot again.
+		timeout := etcdRestoreDefaultTimeout
+		if status.TimeoutSeconds > 0 {
+			timeout = time.Duration(status.TimeoutSeconds) * time.Second
+		}
+
+		restore, err := json.Marshal(bootstrapv1.EtcdRestoreBootstrap{
+			ID:           status.ID,
+			SnapshotName: status.SnapshotName,
+			NotAfter:     new(metav1.NewTime(now.Add(timeout + etcdRestoreNodeMargin).UTC().Truncate(time.Second))),
+		})
 		if err != nil {
 			return ctrl.Result{}, err
 		}

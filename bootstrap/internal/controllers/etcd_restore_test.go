@@ -54,7 +54,7 @@ var _ = Describe("Bootstrap of a control plane machine that restores etcd", func
 	const (
 		namespace = "default"
 		token     = "the-token-of-the-lost-cluster"
-		restore   = `{"id":"r1","snapshotName":"etcd-snapshot-cp-1-1796000000"}`
+		restore   = `{"id":"r1","snapshotName":"etcd-snapshot-cp-1-1796000000","notAfter":"2026-12-02T12:40:00Z"}`
 	)
 
 	var (
@@ -183,7 +183,7 @@ var _ = Describe("Bootstrap of a control plane machine that restores etcd", func
 		Expect(data).ToNot(ContainSubstring("server: https://"), "a restore is refused by RKE2 when a server URL is set")
 		Expect(data).To(ContainSubstring("etcd-s3: true"))
 		Expect(data).To(ContainSubstring("etcd-s3-bucket: snapshots"))
-		Expect(data).To(ContainSubstring("  - \"/opt/rke2-etcd-restore.sh r1 etcd-snapshot-cp-1-1796000000 /var/lib/rancher/rke2\"\n  - 'systemctl start rke2-server.service'"))
+		Expect(data).To(ContainSubstring("  - \"/opt/rke2-etcd-restore.sh r1 etcd-snapshot-cp-1-1796000000 /var/lib/rancher/rke2 1796215200\"\n  - 'systemctl start rke2-server.service'"))
 		Expect(data).To(ContainSubstring("path: /opt/rke2-etcd-restore.sh"))
 
 		for _, purpose := range caPurposes {

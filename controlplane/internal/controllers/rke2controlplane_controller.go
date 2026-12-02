@@ -113,6 +113,10 @@ type RKE2ControlPlaneReconciler struct {
 	controller                controller.Controller
 	ssaCache                  ssa.Cache
 
+	// etcdRestoreReader reads the RKE2ControlPlane without a cache while a restore is requested: the state of a
+	// restore is kept in an annotation, and a reconcile that follows its own write at once may see the object
+	// from before that write. Nil means that the object of the reconcile is used as it is.
+	etcdRestoreReader client.Reader
 	// etcdRestoreProber probes a control plane for which a restore is requested; nil means the default prober.
 	etcdRestoreProber EtcdRestoreProber
 	// etcdRestoreClock is the clock of a restore; nil means time.Now.
@@ -297,6 +301,7 @@ func (r *RKE2ControlPlaneReconciler) SetupWithManager(
 
 	r.controller = c
 	r.recorder = mgr.GetEventRecorderFor("rke2-control-plane-controller")
+	r.etcdRestoreReader = mgr.GetAPIReader()
 	r.ssaCache = ssa.NewCache("rke2-control-plane")
 
 	// Set up a clusterCache to provide to controllers

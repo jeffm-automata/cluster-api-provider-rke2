@@ -51,6 +51,10 @@ type EtcdRestoreBootstrap struct {
 	ID string `json:"id"`
 	// SnapshotName is the name of the snapshot object in the S3 store.
 	SnapshotName string `json:"snapshotName"`
+	// NotAfter is the time after which the node must not restore any more. Bootstrap data is kept as long as its
+	// Machine, and an infrastructure provider may start a machine again from it (a rebuilt VM, a disk that was
+	// reset): without the limit such a machine would restore the old snapshot again, unasked.
+	NotAfter *metav1.Time `json:"notAfter,omitempty"`
 }
 
 // RKE2ConfigSpec defines the desired state of RKE2Config.
