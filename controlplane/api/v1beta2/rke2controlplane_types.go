@@ -726,6 +726,9 @@ type EtcdRestoreStatus struct {
 	FailedProbes     int32        `json:"failedProbes,omitempty"`
 	FirstFailedProbe *metav1.Time `json:"firstFailedProbe,omitempty"`
 	LastProbe        *metav1.Time `json:"lastProbe,omitempty"`
+	// RemovedNodes are the nodes of the control plane machines that were deleted for the restore. Their Node objects
+	// come back with the snapshot and are deleted from the restored cluster.
+	RemovedNodes []string `json:"removedNodes,omitempty"`
 	// Machine is the Machine that restores the snapshot.
 	Machine          string       `json:"machine,omitempty"`
 	StartedAt        *metav1.Time `json:"startedAt,omitempty"`

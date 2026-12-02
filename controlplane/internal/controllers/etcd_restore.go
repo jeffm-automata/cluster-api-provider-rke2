@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,8 +66,9 @@ import (
 //	                  still runs with lost data, or one the infrastructure provider built again from the old
 //	                  bootstrap data) can join the restored cluster as a member nobody accounts for.
 //	Restoring         ONE new Machine is created whose bootstrap restores the snapshot before RKE2 starts.
-//	Completed         the restored API answers, carries the mark of this request, and the node is Ready:
-//	                  ordinary reconciliation scales the control plane up again with ordinary joins.
+//	Completed         the restored API answers, carries the mark of this request, and the node is Ready. The Node
+//	                  objects of the deleted machines, which came back with the snapshot, are deleted; ordinary
+//	                  reconciliation scales the control plane up again with ordinary joins.
 
 const (
 	// etcdRestoreMinFailedProbes and etcdRestoreMinObservation: the control plane counts as not answering only
@@ -505,6 +507,34 @@ func etcdRestoreMarker(ctx context.Context, workloadCluster rke2.WorkloadCluster
 	return reader.EtcdRestoreMarker(ctx)
 }
 
+// etcdRestoreNodeRemover is implemented by a workload cluster that can delete Node objects (rke2.Workload does).
+type etcdRestoreNodeRemover interface {
+	DeleteNodes(ctx context.Context, names []string) ([]string, error)
+}
+
+// etcdRestoreDeleteNodes deletes the Node objects of the machines that were deleted for the restore; never the node
+// of the restore machine.
+func etcdRestoreDeleteNodes(ctx context.Context, workloadCluster rke2.WorkloadCluster, nodes []string, keep string) ([]string, error) {
+	names := make([]string, 0, len(nodes))
+
+	for _, node := range nodes {
+		if node != keep {
+			names = append(names, node)
+		}
+	}
+
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	remover, ok := workloadCluster.(etcdRestoreNodeRemover)
+	if !ok {
+		return nil, fmt.Errorf("the workload cluster client %T cannot delete nodes", workloadCluster)
+	}
+
+	return remover.DeleteNodes(ctx, names)
+}
+
 func etcdRestoreMachine(machines collections.Machines, id string) *clusterv1.Machine {
 	for _, machine := range machines {
 		if machine.Annotations[controlplanev1.EtcdRestoreMachineAnnotation] == id {
@@ -542,6 +572,11 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRemoveMachines(
 		// earlier request that failed): nothing creates control plane machines while a restore runs.
 		if err := r.etcdRestoreDeleteMachine(ctx, machine); err != nil {
 			return ctrl.Result{}, fmt.Errorf("etcd restore: %w", err)
+		}
+
+		// The Node of this machine comes back with the snapshot; it is deleted when the restored cluster answers.
+		if node := machine.Status.NodeRef.Name; node != "" && !slices.Contains(status.RemovedNodes, node) {
+			status.RemovedNodes = append(status.RemovedNodes, node)
 		}
 
 		remaining = append(remaining, machine.Name)
@@ -654,10 +689,23 @@ func (r *RKE2ControlPlaneReconciler) etcdRestoreRestore(
 		case !conditions.IsTrue(machine, clusterv1.MachineNodeReadyCondition):
 			waitingFor = "etcd is restored; the node of the restore machine is not Ready yet"
 		default:
+			// The Node objects of the machines that were deleted came back with the snapshot. Nothing will ever make
+			// them Ready, and as control plane nodes without a Machine they keep the control plane reported unhealthy.
+			removed, err := etcdRestoreDeleteNodes(ctx, workloadCluster, status.RemovedNodes, machine.Status.NodeRef.Name)
+			if err != nil {
+				waitingFor = "etcd is restored; removing the nodes of the machines from before: " + err.Error()
+
+				break
+			}
+
 			note := ""
+			if len(removed) > 0 {
+				note = " The Node objects of the machines from before were deleted: " + strings.Join(removed, ", ") + "."
+			}
+
 			if method := rcp.Spec.RegistrationMethod; method != controlplanev1.RegistrationMethodControlPlaneEndpoint &&
 				method != controlplanev1.RegistrationMethodAddress {
-				note = " Agents registered with a machine address of the lost control plane (registrationMethod is not " +
+				note += " Agents registered with a machine address of the lost control plane (registrationMethod is not " +
 					"control-plane-endpoint or address): roll out the worker machines so that they find the new servers."
 			}
 

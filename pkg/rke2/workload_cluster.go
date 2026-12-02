@@ -281,6 +281,26 @@ func (w *Workload) EtcdRestoreMarker(ctx context.Context) (string, error) {
 	return marker.Data["id"], nil
 }
 
+// DeleteNodes deletes the named Node objects and returns the names of those that existed.
+func (w *Workload) DeleteNodes(ctx context.Context, names []string) ([]string, error) {
+	deleted := []string{}
+
+	for _, name := range names {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := w.Delete(ctx, node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+
+			return deleted, fmt.Errorf("deleting Node %s: %w", name, err)
+		}
+
+		deleted = append(deleted, name)
+	}
+
+	return deleted, nil
+}
+
 // ClusterStatus returns the status of the cluster.
 func (w *Workload) ClusterStatus(ctx context.Context) ClusterStatus {
 	status := ClusterStatus{}
