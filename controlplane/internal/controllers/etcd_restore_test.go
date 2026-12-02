@@ -45,8 +45,10 @@ import (
 type restoreTestManagement struct {
 	*rke2.Management
 
-	unreachable bool
-	marker      string
+	unreachable  bool
+	marker       string
+	nodes        map[string]bool
+	deletedNodes []string
 }
 
 func (m *restoreTestManagement) GetWorkloadCluster(_ context.Context, _ *clusterv1.Cluster) (rke2.WorkloadCluster, error) {
@@ -54,17 +56,33 @@ func (m *restoreTestManagement) GetWorkloadCluster(_ context.Context, _ *cluster
 		return nil, &rke2.RemoteClusterConnectionError{Name: "test", Err: errors.New("connection refused")}
 	}
 
-	return &restoreTestWorkload{marker: m.marker}, nil
+	return &restoreTestWorkload{management: m}, nil
 }
 
 type restoreTestWorkload struct {
 	rke2.WorkloadCluster
 
-	marker string
+	management *restoreTestManagement
+}
+
+func (w *restoreTestWorkload) DeleteNodes(_ context.Context, names []string) ([]string, error) {
+	deleted := []string{}
+
+	for _, name := range names {
+		if w.management.nodes[name] {
+			delete(w.management.nodes, name)
+
+			deleted = append(deleted, name)
+		}
+	}
+
+	w.management.deletedNodes = append(w.management.deletedNodes, deleted...)
+
+	return deleted, nil
 }
 
 func (w *restoreTestWorkload) EtcdRestoreMarker(_ context.Context) (string, error) {
-	return w.marker, nil
+	return w.management.marker, nil
 }
 
 var _ = Describe("Restore of a lost control plane from an etcd snapshot", func() {
@@ -256,6 +274,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 			Expect(cl.Create(ctx, machine)).To(Succeed())
 
 			machine.Status.Addresses = clusterv1.MachineAddresses{{Type: clusterv1.MachineInternalIP, Address: fmt.Sprintf("192.0.2.%d", 20+i)}}
+			machine.Status.NodeRef = clusterv1.MachineNodeReference{Name: fmt.Sprintf("lost-node-%d", i)}
 			Expect(cl.Status().Update(ctx, machine)).To(Succeed())
 
 			machines = append(machines, machine)
@@ -264,7 +283,12 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		now = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 		probe = EtcdRestoreProbeResult{}
 		probes = 0
-		mgmt = &restoreTestManagement{Management: &rke2.Management{Client: cl}, unreachable: true}
+		// The restored cluster: the nodes of two of the lost machines are in the snapshot, the third joined after it.
+		mgmt = &restoreTestManagement{
+			Management:  &rke2.Management{Client: cl},
+			unreachable: true,
+			nodes:       map[string]bool{"lost-node-0": true, "lost-node-1": true, "restored-node": true, "worker": true},
+		}
 		r = &RKE2ControlPlaneReconciler{
 			Client:                    cl,
 			Scheme:                    testEnv.GetScheme(),
@@ -647,6 +671,7 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		Expect(reconcile()).To(BeTrue())
 		Expect(status().Phase).To(Equal(controlplanev1.EtcdRestorePhaseRestoring))
 		Expect(status().Message).To(ContainSubstring("not Ready yet"))
+		Expect(mgmt.deletedNodes).To(BeEmpty(), "no node is deleted before the restore is verified")
 
 		machine.Status.Conditions = []metav1.Condition{{
 			Type: clusterv1.MachineNodeReadyCondition, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now(),
@@ -659,6 +684,12 @@ var _ = Describe("Restore of a lost control plane from an etcd snapshot", func()
 		Expect(st.Phase).To(Equal(controlplanev1.EtcdRestorePhaseCompleted))
 		Expect(st.CompletedAt).ToNot(BeNil())
 		Expect(st.Machine).To(Equal(machine.Name))
+
+		By("deleting the Node objects of the machines from before, which came back with the snapshot, and no other")
+		Expect(st.RemovedNodes).To(ConsistOf("lost-node-0", "lost-node-1", "lost-node-2"))
+		Expect(mgmt.deletedNodes).To(ConsistOf("lost-node-0", "lost-node-1"))
+		Expect(mgmt.nodes).To(Equal(map[string]bool{"restored-node": true, "worker": true}))
+		Expect(st.Message).To(ContainSubstring("lost-node-0, lost-node-1"))
 
 		current := &clusterv1.Machine{}
 		Expect(cl.Get(ctx, client.ObjectKeyFromObject(machine), current)).To(Succeed())
