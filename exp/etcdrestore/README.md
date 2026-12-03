@@ -60,7 +60,7 @@ to the restore it runs and ships no `etcdutl`, so the controller does the same w
    rebuild by a Job on each such server). Its watch cache then begins above every old version, so each watch from
    before the restore is answered "too old resource version" and its client lists again.
 
-The cost grows with what the cluster wrote between the snapshot and the restore (the writes are limited to 30
+The cost grows with what the cluster wrote between the snapshot and the restore (the writes are limited to 120
 minutes; the result message says what was reached, and warns when the revision could not be moved).
 
 Failure behaviour: a wrong name or an unreachable store fails in step 1. If the reset fails, the init server puts its

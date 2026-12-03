@@ -49,7 +49,7 @@ const (
 	// rebuildLimit: the provider's own limit is 30 minutes for the restore machine, after 3 minutes of checks.
 	rebuildLimit = 50 * time.Minute
 	// rebuiltVerifyLimit: the agents and two more servers join after the rebuild.
-	rebuiltVerifyLimit = 60 * time.Minute
+	rebuiltVerifyLimit = 180 * time.Minute
 	// agentRestartLimit: how long a Job that restarts rke2-agent may take before the message says what to do by hand.
 	agentRestartLimit = 6 * time.Minute
 	// agentRestartDeadline: the Job's own limit, in seconds.
@@ -66,7 +66,7 @@ const (
 	agentRetryEvery = 15 * time.Second
 	// agentRestartGiveUp: after this long in Verifying without a started pod the restore ends as Failed and says what
 	// to do by hand.
-	agentRestartGiveUp = 30 * time.Minute
+	agentRestartGiveUp = 130 * time.Minute
 )
 
 // S3Head asks the store for an object; it returns the HTTP status, or an error when the store gave no answer.

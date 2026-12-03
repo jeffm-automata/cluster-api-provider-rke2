@@ -56,8 +56,10 @@ var (
 	pumpMarginGuessed uint64 = 100000
 	// pumpMarginObserved is written after the kubelets of the kept nodes have answered, for other clients on them.
 	pumpMarginObserved uint64 = 20000
-	// pumpLimit is how long the controller writes before it gives up and says so.
-	pumpLimit = 30 * time.Minute
+	// pumpLimit is how long the controller writes before it gives up and says so. In the lab the API server of a
+	// small cluster took 85 to 110 writes a second, about twenty times what the cluster writes by itself: a snapshot
+	// that is twelve hours old there needs about 40 minutes.
+	pumpLimit = 120 * time.Minute
 )
 
 // pooler is implemented by a client that can keep connections open for many requests in a row.

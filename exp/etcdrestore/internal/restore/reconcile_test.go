@@ -543,7 +543,7 @@ func TestNoResultWithinLimit(t *testing.T) {
 	w := newWorld(t)
 	w.toRestoring()
 	w.wl.down = errors.New("connection refused")
-	w.now = w.now.Add(3 * time.Hour) // the limit includes the time the controller may write to move the revision
+	w.now = w.now.Add(5 * time.Hour) // the limit includes the time the controller may write to move the revision
 	st := w.run("r1", "none", 3)
 	w.mustFail(st, "no result within")
 	if !strings.Contains(st.Message, "does not answer") {

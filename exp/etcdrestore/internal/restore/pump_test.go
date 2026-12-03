@@ -114,7 +114,7 @@ func TestInPlacePumpTimeoutIsSaid(t *testing.T) {
 	}
 	w.now = w.now.Add(pumpLimit + time.Minute)
 	st = w.run("r1", "none", 2)
-	if !strings.HasPrefix(st.Pump.Result, "timeout: after 30m0s the revision was at ") || w.cm()["pumped"] != "timeout" || st.Phase != v1alpha1.PhaseRestoring {
+	if !strings.HasPrefix(st.Pump.Result, "timeout: after "+pumpLimit.String()+" the revision was at ") || w.cm()["pumped"] != "timeout" || st.Phase != v1alpha1.PhaseRestoring {
 		t.Fatalf("after the limit: %+v cm=%v", st.Pump, w.cm())
 	}
 	if n := pumpNote(&st); !strings.Contains(n, "WARNING: the revision of the restored cluster was NOT moved") || !strings.Contains(n, "systemctl restart rke2-agent") {
