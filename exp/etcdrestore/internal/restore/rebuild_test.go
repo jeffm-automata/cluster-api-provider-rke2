@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -249,10 +250,14 @@ func TestRebuiltClusterIsVerified(t *testing.T) {
 	if !strings.Contains(string(script), "systemctl restart rke2-agent") || kube.Str(job, "spec", "template", "spec", "nodeName") != "w-a" {
 		t.Fatalf("job: %s", script)
 	}
-	// A Job that does not start: after a while the message says what to do by hand.
+	// A Job that does not start: after a while the message says what to do by hand, and the Job is replaced by a new one.
+	first := l.jobs()[0]
 	l.now = l.now.Add(agentRestartLimit + time.Second)
-	if st = l.run("r1", "none", 1); !strings.Contains(st.Message, "by hand") {
+	if st = l.run("r1", "none", 1); !strings.Contains(st.Message, "by hand") || !strings.Contains(st.Message, "w-a: Job 2") {
 		t.Fatalf("message: %s", st.Message)
+	}
+	if st = l.run("r1", "none", 1); len(l.jobs()) != 1 || l.jobs()[0] == first || !strings.HasSuffix(l.jobs()[0], "-agent-restart-0-2") || st.AgentRestarts["w-a"].Attempt != 2 {
+		t.Fatalf("the Job that did not start is replaced by a second one: %v %+v", l.jobs(), st.AgentRestarts["w-a"])
 	}
 	l.finishJobs(true)
 	st = l.run("r1", "none", 3)
@@ -295,6 +300,77 @@ func TestRebuiltAgentRestartFails(t *testing.T) {
 	l.run("r1", "none", 2)
 	l.finishJobs(false)
 	l.mustFail(l.run("r1", "none", 3), "by hand")
+}
+
+// A worker that was kept through the loss: its kubelet does not see the first Jobs (lab, 2026-12-03). Each Job whose
+// pod is not started is replaced; a Job whose pod the kubelet has taken up is left alone; after the limit the restore
+// fails and says what to do by hand.
+func TestRebuiltAgentRestartIsTriedAgainUntilTheKubeletStartsAJob(t *testing.T) {
+	l := newLostWorld(t)
+	l.toRebuilding()
+	l.provider("Completed", "done")
+	l.run("r1", v1alpha1.PhaseVerifying, 3)
+	l.wl.down = nil
+	l.now = l.now.Add(time.Minute)
+	l.wl.put(Leases, kube.Object{"metadata": map[string]any{"name": "w-a", "namespace": "kube-node-lease"},
+		"spec": map[string]any{"renewTime": l.now.UTC().Format("2006-01-02T15:04:05.000000Z")}})
+	pod := func(job string, status map[string]any) {
+		l.wl.put(Pods, kube.Object{"metadata": map[string]any{"name": job + "-x", "namespace": Namespace, "labels": map[string]any{"job-name": job}}, "status": status})
+	}
+	name := func(k string) string { return strings.TrimPrefix(k, "jobs/"+Namespace+"/") }
+	st := l.run("r1", "none", 2)
+	if len(l.jobs()) != 1 || !strings.HasSuffix(l.jobs()[0], "-agent-restart-0-1") {
+		t.Fatalf("first Job: %v", l.jobs())
+	}
+	pod(name(l.jobs()[0]), map[string]any{"phase": "Pending"})
+	// Not yet: the Job is younger than the retry interval
+	l.now = l.now.Add(agentRetryEvery - 5*time.Second)
+	if st = l.run("r1", "none", 1); st.AgentRestarts["w-a"].Attempt != 1 || len(l.jobs()) != 1 {
+		t.Fatalf("a young Job is left alone: %+v %v", st.AgentRestarts["w-a"], l.jobs())
+	}
+	for want := 2; want <= 4; want++ {
+		l.now = l.now.Add(agentRetryEvery + time.Second)
+		st = l.run("r1", "none", 2)
+		if st.AgentRestarts["w-a"].Attempt != want || len(l.jobs()) != 1 || !strings.HasSuffix(l.jobs()[0], fmt.Sprintf("-agent-restart-0-%d", want)) {
+			t.Fatalf("Job %d replaces the one that did not start: %+v %v", want, st.AgentRestarts["w-a"], l.jobs())
+		}
+		if !strings.Contains(st.Message, fmt.Sprintf("w-a: Job %d", want)) || st.Phase != v1alpha1.PhaseVerifying {
+			t.Fatalf("message: %s", st.Message)
+		}
+		pod(name(l.jobs()[0]), map[string]any{"phase": "Pending"})
+	}
+	// The kubelet has taken up the pod of the fourth Job: it is not replaced, however long it runs
+	pod(name(l.jobs()[0]), map[string]any{"phase": "Pending", "startTime": "2026-12-03T09:30:00Z"})
+	l.now = l.now.Add(3 * agentRetryEvery)
+	if st = l.run("r1", "none", 2); st.AgentRestarts["w-a"].Attempt != 4 || len(l.jobs()) != 1 {
+		t.Fatalf("a Job whose pod was started is left alone: %+v %v", st.AgentRestarts["w-a"], l.jobs())
+	}
+	script, _ := json.Marshal(l.wl.objs[l.jobs()[0]])
+	if !strings.Contains(string(script), "agent-restarted-$ID") {
+		t.Fatalf("the restart is marked on the node, so that a second pod does not restart the agent again: %s", script)
+	}
+	l.finishJobs(true)
+	if st = l.run("r1", "none", 2); !st.AgentsRestarted || !st.AgentRestarts["w-a"].Done {
+		t.Fatalf("restarted: %+v", st)
+	}
+}
+
+func TestRebuiltAgentRestartGivesUpAndSaysWhatToDo(t *testing.T) {
+	l := newLostWorld(t)
+	l.toRebuilding()
+	l.provider("Completed", "done")
+	l.run("r1", v1alpha1.PhaseVerifying, 3)
+	l.wl.down = nil
+	l.now = l.now.Add(time.Minute)
+	l.wl.put(Leases, kube.Object{"metadata": map[string]any{"name": "w-a", "namespace": "kube-node-lease"},
+		"spec": map[string]any{"renewTime": l.now.UTC().Format("2006-01-02T15:04:05.000000Z")}})
+	l.run("r1", "none", 2)
+	l.now = l.now.Add(agentRestartGiveUp)
+	st := l.run("r1", "none", 2)
+	l.mustFail(st, "by hand")
+	if !strings.HasPrefix(st.Message, "the control plane was rebuilt from snap-a, but rke2-agent could not be restarted on w-a: its kubelet started none of 1 Jobs") || !strings.Contains(st.Message, "replace the worker machine") {
+		t.Fatalf("message: %s", st.Message)
+	}
 }
 
 func TestDeletedWhileRebuildingWithdrawsTheRequest(t *testing.T) {

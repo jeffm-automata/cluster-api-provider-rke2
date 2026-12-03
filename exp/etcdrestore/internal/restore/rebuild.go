@@ -54,6 +54,19 @@ const (
 	agentRestartLimit = 6 * time.Minute
 	// agentRestartDeadline: the Job's own limit, in seconds.
 	agentRestartDeadline = 900
+	// agentRetryEvery: a restart Job whose pod the kubelet has not started after this long is replaced by a new Job.
+	// A kubelet that was kept through the loss of the control plane goes on watching from the resource version it
+	// had reached in the cluster that is gone. The restored cluster is behind that version by everything that was
+	// written between the snapshot and the loss, and the API server does not refuse such a watch: it delivers
+	// nothing until the cluster has passed that version, and what was created before is never delivered. A Job
+	// created too early is therefore never started. Only a pod created later reaches the node, and only trying
+	// tells when (seen in the lab on 2026-12-03: the first Job, created 66 s after the restored API answered, was
+	// still not started when its 15 minutes ended).
+	agentRetryEvery = 45 * time.Second
+	// agentRestartGiveUp: after this long in Verifying without a started pod the restore ends as Failed and says what
+	// to do by hand. The wait grows with the age of the snapshot at the loss; this covers a snapshot that was some
+	// tens of minutes old.
+	agentRestartGiveUp = 30 * time.Minute
 )
 
 // S3Head asks the store for an object; it returns the HTTP status, or an error when the store gave no answer.
@@ -61,7 +74,10 @@ type S3Head func(ctx context.Context, target s3check.Target, object string) (int
 
 // restartAgent restarts rke2-agent from a unit of its own, a moment after the Job's pod has ended.
 const restartAgent = hostPath + `
+M=/var/lib/rancher/e3-restore/agent-restarted-$ID
+if [ -e "$M" ]; then echo "rke2-agent was already restarted for $ID on $(hostname)"; exit 0; fi
 systemctl is-active --quiet rke2-agent || { echo "rke2-agent is not active on $(hostname)"; exit 1; }
+mkdir -p /var/lib/rancher/e3-restore; chmod 700 /var/lib/rancher/e3-restore; : > "$M"
 systemd-run --quiet --collect --unit "e3-restore-agent-$ID" /bin/sh -c 'sleep 5; systemctl restart rke2-agent'
 echo "restart of rke2-agent scheduled on $(hostname)"
 `
@@ -310,26 +326,65 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 			}
 			st.Agents = agents
 		}
+		if st.AgentRestarts == nil {
+			st.AgentRestarts = map[string]*v1alpha1.AgentRestart{}
+		}
 		done := 0
+		var retried []string
 		for i, a := range st.Agents {
-			name := jobName(st.ID, fmt.Sprintf("agent-restart-%d", i))
+			ar := st.AgentRestarts[a]
+			if ar == nil {
+				ar = &v1alpha1.AgentRestart{Attempt: 1}
+				st.AgentRestarts[a] = ar
+			}
+			if ar.Done {
+				done++
+				continue
+			}
+			name := jobName(st.ID, fmt.Sprintf("agent-restart-%d-%d", i, ar.Attempt))
 			job := hostJob(name, st.ID, a, restartAgent, map[string]string{"ID": st.ID}, r.Image)
 			job["spec"].(map[string]any)["activeDeadlineSeconds"] = agentRestartDeadline
-			if _, err := wl.Create(ctx, Jobs, Namespace, job); err != nil && !kube.IsAlreadyExists(err) {
+			_, err := wl.Create(ctx, Jobs, Namespace, job)
+			if err != nil && !kube.IsAlreadyExists(err) {
 				return wait(fmt.Sprintf("creating the Job that restarts rke2-agent on %s: %v", a, err))
+			}
+			if err == nil || ar.Since == "" {
+				ar.Since = r.stamp()
 			}
 			finished, ok, log := jobResult(ctx, wl, name)
 			if finished && !ok {
 				return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but rke2-agent could not be restarted on %s: %s. Restart it there by hand (systemctl restart rke2-agent).", er.Spec.SnapshotName, a, log))
 			}
 			if finished {
+				ar.Done = true
 				done++
+				continue
+			}
+			// The node's kubelet has not started the pod of this Job (see agentRetryEvery): a new Job, later.
+			since, _ := time.Parse(time.RFC3339, ar.Since)
+			if r.Now().Sub(since) > agentRetryEvery && !jobPodStarted(ctx, wl, name) {
+				if r.since(er) > agentRestartGiveUp {
+					return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but rke2-agent could not be restarted on %s: its kubelet started none of %d Jobs in %s. "+
+						"A kubelet that was kept through the loss sees new pods only when the restored cluster has made up what was written between the snapshot and the loss. "+
+						"Restart it there by hand (systemctl restart rke2-agent), or replace the worker machine.", er.Spec.SnapshotName, a, ar.Attempt, agentRestartGiveUp))
+				}
+				if err := wl.Delete(ctx, Jobs, Namespace, name); err != nil {
+					return wait(fmt.Sprintf("replacing the Job that restarts rke2-agent on %s: %v", a, err))
+				}
+				ar.Attempt++
+				ar.Since = ""
+				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
+			} else if ar.Attempt > 1 {
+				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
 			}
 		}
 		if done < len(st.Agents) {
 			why := fmt.Sprintf("rke2-agent restarted on %d of %d agent nodes", done, len(st.Agents))
+			if len(retried) > 0 {
+				why += " (" + strings.Join(retried, ", ") + "; the kubelet of a node that was kept does not see pods created before the restored cluster has made up what was written between the snapshot and the loss, so the Job is created again every " + agentRetryEvery.String() + ")"
+			}
 			if r.since(er) > agentRestartLimit {
-				why += " (a node whose Job does not start does not see new pods: restart rke2-agent there by hand, or replace the worker machine)"
+				why += " (a node whose Job does not start does not see new pods; if this stays: restart rke2-agent there by hand, or replace the worker machine)"
 			}
 			return wait(why)
 		}
@@ -380,6 +435,24 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 		msg += "; removed nodes that no Machine claims: " + strings.Join(st.RemovedNodes, ", ")
 	}
 	return r.finish(ctx, er, v1alpha1.PhaseSucceeded, msg)
+}
+
+// jobPodStarted says whether the kubelet has taken up a pod of the Job: it has a start time, or a phase beyond Pending.
+// When the pods cannot be listed the answer is yes: a Job is not replaced on a failed read.
+func jobPodStarted(ctx context.Context, wl kube.Client, job string) bool {
+	pods, err := wl.List(ctx, Pods, Namespace, "job-name="+job)
+	if err != nil {
+		return true
+	}
+	for _, p := range pods {
+		if kube.Str(p, "status", "startTime") != "" {
+			return true
+		}
+		if ph := kube.Str(p, "status", "phase"); ph != "" && ph != "Pending" {
+			return true
+		}
+	}
+	return false
 }
 
 func rebuildMachine(st *v1alpha1.EtcdRestoreStatus) string {

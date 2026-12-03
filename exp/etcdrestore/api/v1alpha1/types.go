@@ -96,14 +96,24 @@ type EtcdRestoreStatus struct {
 	// SnapshotChecked says how the snapshot was checked before a rebuild: "found", or "skipped".
 	SnapshotChecked string `json:"snapshotChecked,omitempty"`
 	// AgentsRestarted: the Jobs that restart rke2-agent after a rebuild have succeeded.
-	AgentsRestarted bool   `json:"agentsRestarted,omitempty"`
-	PhaseStartedAt  string `json:"phaseStartedAt,omitempty"`
+	AgentsRestarted bool `json:"agentsRestarted,omitempty"`
+	// AgentRestarts: per agent node, where the restart of rke2-agent after a rebuild stands (RESTOREUI2).
+	AgentRestarts  map[string]*AgentRestart `json:"agentRestarts,omitempty"`
+	PhaseStartedAt string                   `json:"phaseStartedAt,omitempty"`
 	// FailureSeenAt: when a server first reported a failure while the init server had not reported yet.
 	FailureSeenAt string `json:"failureSeenAt,omitempty"`
 	// StartedAt is when "go" was written: from then on the cluster is being changed.
 	StartedAt   string      `json:"startedAt,omitempty"`
 	CompletedAt string      `json:"completedAt,omitempty"`
 	Conditions  []Condition `json:"conditions,omitempty"`
+}
+
+// AgentRestart is the restart of rke2-agent on one agent node after a rebuild. A Job whose pod the node's kubelet
+// does not start is replaced by a new one: Attempt counts them, Since is when the Job of this attempt was created.
+type AgentRestart struct {
+	Attempt int    `json:"attempt"`
+	Since   string `json:"since,omitempty"`
+	Done    bool   `json:"done,omitempty"`
 }
 
 // Condition follows the Kubernetes convention; the one type written is "Restored".
