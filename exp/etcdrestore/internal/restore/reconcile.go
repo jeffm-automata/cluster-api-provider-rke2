@@ -51,6 +51,8 @@ type Reconciler struct {
 	Now      func() time.Time
 	Image    string
 	Log      func(format string, args ...any)
+	// S3Head asks the S3 store for a snapshot object before a rebuild; nil means s3check.Head.
+	S3Head S3Head
 }
 
 func (r *Reconciler) logf(format string, args ...any) {
@@ -96,7 +98,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, obj kube.Object) (time.Durat
 		_ = json.Unmarshal(after, &st)
 		// A merge patch does not remove keys that became empty; none of the status fields is ever cleared but
 		// pausedCluster, which is written explicitly.
+		// pausedCluster, which is written explicitly (as is apiDownSince, cleared when the API answers again).
 		st["pausedCluster"] = er.Status.PausedCluster
+		st["apiDownSince"] = er.Status.APIDownSince
 		if _, err := r.Mgmt.MergePatch(ctx, Restores, er.Metadata.Namespace, er.Metadata.Name, "status", kube.Object{"status": st}); err != nil {
 			return 5 * time.Second, fmt.Errorf("write status: %w", err)
 		}
@@ -126,6 +130,13 @@ func (r *Reconciler) deleted(ctx context.Context, er *v1alpha1.EtcdRestore) (tim
 		if er.Status.PausedCluster {
 			if _, err := r.Mgmt.MergePatch(ctx, Clusters, ns, er.Spec.ClusterName, "", kube.Object{"spec": kube.Object{"paused": false}}); err != nil && !kube.IsNotFound(err) {
 				return 10 * time.Second, fmt.Errorf("unpause before deletion: %w", err)
+			}
+		}
+		if er.Status.Phase == v1alpha1.PhaseRebuilding {
+			// The control plane provider finishes a rebuild that has created its machine; a request it is still
+			// checking ends here.
+			if err := r.withdraw(ctx, er); err != nil {
+				return 10 * time.Second, fmt.Errorf("remove the rebuild request before deletion: %w", err)
 			}
 		}
 		r.logf("%s/%s: deleted in phase %s; the Cluster is unpaused, node units that already started go on by themselves", ns, er.Metadata.Name, er.Status.Phase)
@@ -190,7 +201,12 @@ func (r *Reconciler) step(ctx context.Context, er *v1alpha1.EtcdRestore) time.Du
 		return r.arm(ctx, er)
 	case v1alpha1.PhaseRestoring:
 		return r.restoring(ctx, er)
+	case v1alpha1.PhaseRebuilding:
+		return r.rebuilding(ctx, er)
 	case v1alpha1.PhaseVerifying:
+		if er.Status.Rebuilt {
+			return r.verifyRebuilt(ctx, er)
+		}
 		return r.verify(ctx, er)
 	}
 	return 0
@@ -255,8 +271,11 @@ func (r *Reconciler) validate(ctx context.Context, er *v1alpha1.EtcdRestore) tim
 		}
 		nodes, err := wl.List(ctx, Nodes, "", "")
 		if err != nil {
-			return r.retryOrFail(er, fail, "the cluster's API does not answer (%v). An in-place restore needs a running control plane.", err)
+			// No API: nothing can be restored in place. The control plane provider is asked to rebuild the control
+			// plane from the snapshot; it does so only if the control plane is really gone.
+			return r.requestRebuild(ctx, er, cluster, err)
 		}
+		er.Status.APIDownSince = ""
 		var servers []v1alpha1.Server
 		var agents []string
 		for _, n := range nodes {

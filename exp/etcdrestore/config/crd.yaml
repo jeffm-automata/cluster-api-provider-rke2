@@ -47,6 +47,15 @@ spec:
                 enum: [auto, local, s3]
                 default: auto
                 description: auto takes the file on a present server node, else the object in the S3 bucket.
+              controlPlaneLost:
+                type: boolean
+                description: >-
+                  Statement that every control plane machine is lost or its etcd data is. Only looked at when the
+                  cluster's API does not answer; the control plane is then rebuilt from the snapshot in the S3 store
+                  also when the infrastructure still reports machines.
+              skipSnapshotCheck:
+                type: boolean
+                description: Do not check from the management cluster that the bucket holds the snapshot before a rebuild.
               timeouts:
                 type: object
                 properties:

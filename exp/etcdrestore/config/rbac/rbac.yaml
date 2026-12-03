@@ -21,6 +21,7 @@ rules:
 - {apiGroups: [etcdrestore.e3p.io], resources: [etcdrestores/status], verbs: [get, patch, update]}
 - {apiGroups: [cluster.x-k8s.io], resources: [clusters], verbs: [get, patch]}   # patch: spec.paused during a restore
 - {apiGroups: [cluster.x-k8s.io], resources: [machines], verbs: [get, list]}
+- {apiGroups: [controlplane.cluster.x-k8s.io], resources: [rke2controlplanes], verbs: [get, patch]}   # patch: the rebuild request annotation (case B)
 - {apiGroups: [""], resources: [secrets], verbs: [get]}                          # <cluster>-kubeconfig
 ---
 # What somebody who may request a restore needs in the namespace of the cluster.

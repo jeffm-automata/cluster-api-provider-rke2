@@ -486,7 +486,10 @@ func TestSecondRestoreOfTheSameClusterRefused(t *testing.T) {
 	}
 }
 
-func TestUnreachableClusterFailsAfterLimit(t *testing.T) {
+// An unreachable cluster used to fail after the validate limit ("an in-place restore needs a running control
+// plane"). It is now handed to the control plane provider (rebuild_test.go); what stays is that it waits first and
+// that it fails with nothing changed when the control plane cannot be rebuilt from a snapshot.
+func TestUnreachableClusterWaitsThenFailsWithoutAControlPlaneObject(t *testing.T) {
 	w := newWorld(t)
 	w.wl.down = errors.New("dial tcp: i/o timeout")
 	st := w.run("r1", "none", 5)
@@ -495,6 +498,11 @@ func TestUnreachableClusterFailsAfterLimit(t *testing.T) {
 	}
 	w.now = w.now.Add(validateLimit + time.Second)
 	w.mustFail(w.run("r1", "none", 3), "API does not answer")
+	for _, p := range w.mgmt.patches {
+		if !strings.HasPrefix(p, "etcdrestores/") {
+			t.Fatalf("only the restore's own status may be written: %v", w.mgmt.patches)
+		}
+	}
 }
 
 func TestUnpauseIsRetried(t *testing.T) {

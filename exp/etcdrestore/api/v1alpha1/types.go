@@ -15,7 +15,10 @@ const (
 	PhaseValidating = "Validating" // nothing on the cluster is changed in this phase
 	PhaseArming     = "Arming"     // the node units are installed and wait; nothing is stopped yet
 	PhaseRestoring  = "Restoring"  // the servers are stopped, reset and restarted by their units
-	PhaseVerifying  = "Verifying"  // etcd is restored; waiting for every node
+	// PhaseRebuilding: the cluster's API does not answer; the control plane provider rebuilds the control plane from
+	// the snapshot in the S3 store (it decides by its own checks whether it may).
+	PhaseRebuilding = "Rebuilding"
+	PhaseVerifying  = "Verifying" // etcd is restored; waiting for every node
 	PhaseSucceeded  = "Succeeded"
 	PhaseFailed     = "Failed"
 )
@@ -37,6 +40,14 @@ type EtcdRestoreSpec struct {
 	Source string `json:"source,omitempty"`
 	// Timeouts in seconds; zero means the default.
 	Timeouts Timeouts `json:"timeouts,omitempty"`
+	// ControlPlaneLost is the requester's statement that every control plane machine is lost or its etcd data is.
+	// It is only looked at when the cluster's API does not answer: the control plane provider then rebuilds the
+	// control plane also when the infrastructure still reports machines. Without it the provider rebuilds only
+	// when the infrastructure reports every control plane machine as gone.
+	ControlPlaneLost bool `json:"controlPlaneLost,omitempty"`
+	// SkipSnapshotCheck: do not check from the management cluster that the bucket holds the snapshot before a
+	// rebuild is requested (for a store that only the nodes can reach).
+	SkipSnapshotCheck bool `json:"skipSnapshotCheck,omitempty"`
 }
 
 // Timeouts of the node units, in seconds.
@@ -74,8 +85,19 @@ type EtcdRestoreStatus struct {
 	PausedCluster bool     `json:"pausedCluster,omitempty"`
 	RemovedNodes  []string `json:"removedNodes,omitempty"`
 	// CheckCreated: the check Job was created (Validating).
-	CheckCreated   bool   `json:"checkCreated,omitempty"`
-	PhaseStartedAt string `json:"phaseStartedAt,omitempty"`
+	CheckCreated bool `json:"checkCreated,omitempty"`
+	// APIDownSince: when the cluster's API was first found not answering in Validating.
+	APIDownSince string `json:"apiDownSince,omitempty"`
+	// ControlPlane is the RKE2ControlPlane a rebuild was requested from; Rebuild is what it reported last.
+	ControlPlane string         `json:"controlPlane,omitempty"`
+	Rebuild      *RebuildStatus `json:"rebuild,omitempty"`
+	// Rebuilt: the control plane was rebuilt from the snapshot (Verifying then waits for the whole control plane).
+	Rebuilt bool `json:"rebuilt,omitempty"`
+	// SnapshotChecked says how the snapshot was checked before a rebuild: "found", or "skipped".
+	SnapshotChecked string `json:"snapshotChecked,omitempty"`
+	// AgentsRestarted: the Jobs that restart rke2-agent after a rebuild have succeeded.
+	AgentsRestarted bool   `json:"agentsRestarted,omitempty"`
+	PhaseStartedAt  string `json:"phaseStartedAt,omitempty"`
 	// FailureSeenAt: when a server first reported a failure while the init server had not reported yet.
 	FailureSeenAt string `json:"failureSeenAt,omitempty"`
 	// StartedAt is when "go" was written: from then on the cluster is being changed.
@@ -85,6 +107,14 @@ type EtcdRestoreStatus struct {
 }
 
 // Condition follows the Kubernetes convention; the one type written is "Restored".
+// RebuildStatus mirrors the control plane provider's answer to a rebuild request
+// (annotation controlplane.cluster.x-k8s.io/rke2-etcd-restore-status of the RKE2ControlPlane).
+type RebuildStatus struct {
+	Phase   string `json:"phase,omitempty"`
+	Message string `json:"message,omitempty"`
+	Machine string `json:"machine,omitempty"`
+}
+
 type Condition struct {
 	Type               string `json:"type"`
 	Status             string `json:"status"`
