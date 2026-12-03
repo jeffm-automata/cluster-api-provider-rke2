@@ -250,18 +250,44 @@ func TestRebuiltClusterIsVerified(t *testing.T) {
 	if !strings.Contains(string(script), "systemctl restart rke2-agent") || kube.Str(job, "spec", "template", "spec", "nodeName") != "w-a" {
 		t.Fatalf("job: %s", script)
 	}
-	// A Job that does not start: after a while the message says what to do by hand, and the Job is replaced by a new one.
+	// A Job that does not start: the kubelet of the kept worker is behind a revision of the cluster that is gone. The
+	// Job is replaced by a new one, and the controller writes to move the revision forward until one is started.
 	first := l.jobs()[0]
-	l.now = l.now.Add(agentRestartLimit + time.Second)
-	if st = l.run("r1", "none", 1); !strings.Contains(st.Message, "by hand") || !strings.Contains(st.Message, "w-a: Job 2") {
-		t.Fatalf("message: %s", st.Message)
+	l.wl.rev = 3000
+	l.now = l.now.Add(agentRetryEvery + time.Second)
+	if st = l.run("r1", "none", 1); !strings.Contains(st.Message, "moves the revision forward (from 3001 to ") || !strings.Contains(st.Message, "w-a: Job 2") ||
+		st.Pump == nil || st.Pump.Mode != "observed" || st.Pump.Target != 0 || st.Pump.Writes < 2 || st.Pump.Revision <= 3001 {
+		t.Fatalf("message: %s pump: %+v", st.Message, st.Pump)
 	}
 	if st = l.run("r1", "none", 1); len(l.jobs()) != 1 || l.jobs()[0] == first || !strings.HasSuffix(l.jobs()[0], "-agent-restart-0-2") || st.AgentRestarts["w-a"].Attempt != 2 {
 		t.Fatalf("the Job that did not start is replaced by a second one: %v %+v", l.jobs(), st.AgentRestarts["w-a"])
 	}
+	observed := st.Pump.Revision
+	// The kubelet starts the second Job: its revision is passed. A margin more is written for the other clients on the
+	// node, then the kube-apiserver of the restore machine (started before that) is restarted.
+	l.finishJobs(true)
+	l.wl.put(Pods, kube.Object{"metadata": map[string]any{"name": "kube-apiserver-cp-new", "namespace": Namespace},
+		"status": map[string]any{"containerStatuses": []any{map[string]any{"name": "kube-apiserver", "state": map[string]any{"running": map[string]any{"startedAt": l.now.Add(-10 * time.Minute).UTC().Format(time.RFC3339)}}}}}})
+	for i := 0; i < 50 && (st.Pump.Result == "" || len(st.APIServerRestarts) == 0); i++ {
+		st = l.run("r1", "none", 1)
+	}
+	if !st.AgentsRestarted || st.Pump.Result != "reached" || st.Pump.Target < observed+pumpMarginObserved || st.Pump.Revision < st.Pump.Target || st.Pump.DoneAt == "" {
+		t.Fatalf("a margin is written after the kubelet answered: %+v", st.Pump)
+	}
+	if ar := st.APIServerRestarts["cp-new"]; ar == nil || ar.Done || !strings.Contains(st.Message, "kube-apiserver is restarted on cp-new") || len(l.jobs()) != 2 {
+		t.Fatalf("the API server from before the revision was moved is restarted: %+v %s %v", st.APIServerRestarts, st.Message, l.jobs())
+	}
+	for _, k := range l.jobs() {
+		if strings.Contains(k, "-apiserver-") {
+			j, _ := json.Marshal(l.wl.objs[k])
+			if !strings.Contains(string(j), "kill -TERM") || !strings.Contains(string(j), "/readyz") || kube.Str(l.wl.objs[k], "spec", "template", "spec", "nodeName") != "cp-new" {
+				t.Fatalf("job: %s", j)
+			}
+		}
+	}
 	l.finishJobs(true)
 	st = l.run("r1", "none", 3)
-	if !st.AgentsRestarted || st.Phase != v1alpha1.PhaseVerifying || !strings.Contains(st.Message, "not Ready: cp-join") {
+	if !st.APIServerRestarts["cp-new"].Done || st.Phase != v1alpha1.PhaseVerifying || !strings.Contains(st.Message, "not Ready: cp-join") {
 		t.Fatalf("waits for the node that is joining: %+v", st)
 	}
 	for _, n := range []string{"cp-a", "cp-b", "cp-c"} {
@@ -285,6 +311,14 @@ func TestRebuiltClusterIsVerified(t *testing.T) {
 	st = l.run("r1", "none", 3)
 	if st.Phase != v1alpha1.PhaseSucceeded || !strings.Contains(st.Message, "rebuilt from snap-a") || !strings.Contains(st.Message, "c1-cp-new") || len(st.RemovedNodes) != 3 {
 		t.Fatalf("end: %+v", st)
+	}
+	if !strings.Contains(st.Message, "the revision was moved from 3001 to ") || !strings.Contains(st.Message, "until the kubelet of every kept node started a new pod") {
+		t.Fatalf("the end must say what happened to the revision: %s", st.Message)
+	}
+	for k := range l.wl.objs {
+		if strings.Contains(k, "e3-restore-pump-") {
+			t.Fatalf("the ConfigMaps the writes went to must be removed: %s", k)
+		}
 	}
 }
 

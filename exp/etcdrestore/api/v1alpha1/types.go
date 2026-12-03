@@ -100,6 +100,14 @@ type EtcdRestoreStatus struct {
 	// AgentRestarts: per agent node, where the restart of rke2-agent after a rebuild stands (RESTOREUI2).
 	AgentRestarts  map[string]*AgentRestart `json:"agentRestarts,omitempty"`
 	PhaseStartedAt string                   `json:"phaseStartedAt,omitempty"`
+	// RevisionAtGo is the cluster's resource version when "go" was written (in place): a lower bound of what clients
+	// had seen when the servers stopped.
+	RevisionAtGo uint64 `json:"revisionAtGo,omitempty"`
+	// Pump: how the revision of the restored cluster was moved past what clients had seen before (RESTOREFIX).
+	Pump *Pump `json:"pump,omitempty"`
+	// APIServerRestarts: per server node, the restart of kube-apiserver after the revision was moved (after a rebuild;
+	// in place the init server's unit restarts its own).
+	APIServerRestarts map[string]*AgentRestart `json:"apiServerRestarts,omitempty"`
 	// FailureSeenAt: when a server first reported a failure while the init server had not reported yet.
 	FailureSeenAt string `json:"failureSeenAt,omitempty"`
 	// StartedAt is when "go" was written: from then on the cluster is being changed.
@@ -114,6 +122,36 @@ type AgentRestart struct {
 	Attempt int    `json:"attempt"`
 	Since   string `json:"since,omitempty"`
 	Done    bool   `json:"done,omitempty"`
+}
+
+// Pump is the controller's remedy for clients that watched the cluster before the restore. A restore sets etcd back
+// to the snapshot's revision; a client that was not restarted goes on watching from the resource version it had
+// reached, which is now in the future, and the API server sends it nothing until the cluster has passed that version.
+// The controller therefore writes to the restored cluster until its revision is past what any client can have seen
+// (Target), and every kube-apiserver that started before that is then restarted once: its watch cache begins above
+// the old versions, so every watch from before the restore is answered "too old resource version" and the client
+// lists again.
+type Pump struct {
+	// Mode: "exact" when the revision before the restore is known (in place: read on the init server when everything
+	// had stopped), "guessed" when only the revision at "go" is known, "observed" after a rebuild (nobody knows the
+	// lost cluster's last revision: the controller writes until the kubelet of every kept node starts a new pod, and
+	// a margin more).
+	Mode string `json:"mode,omitempty"`
+	// RevisionBefore: the revision clients can have seen (exact, guessed), 0 when it is observed.
+	RevisionBefore uint64 `json:"revisionBefore,omitempty"`
+	// RevisionRestored: the first revision the controller saw on the restored cluster.
+	RevisionRestored uint64 `json:"revisionRestored,omitempty"`
+	// Target: the revision to reach; 0 while it is not known yet (observed, before the kept nodes answer).
+	Target uint64 `json:"target,omitempty"`
+	// Revision: the last revision seen; Writes: how many writes the controller made; Seconds: how long it wrote.
+	Revision  uint64  `json:"revision,omitempty"`
+	Writes    int     `json:"writes,omitempty"`
+	Errors    int     `json:"errors,omitempty"`
+	Seconds   float64 `json:"seconds,omitempty"`
+	StartedAt string  `json:"startedAt,omitempty"`
+	// DoneAt: when Target was reached. Result: "reached", or why not ("timeout: …", "no node was kept: …").
+	DoneAt string `json:"doneAt,omitempty"`
+	Result string `json:"result,omitempty"`
 }
 
 // Condition follows the Kubernetes convention; the one type written is "Restored".

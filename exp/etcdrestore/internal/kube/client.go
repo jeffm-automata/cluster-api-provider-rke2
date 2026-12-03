@@ -144,6 +144,23 @@ func FromKubeconfig(data []byte, timeout time.Duration) (*REST, error) {
 	}, nil
 }
 
+// Pooled returns a client for the same API server that keeps up to conns connections open, for many small requests
+// in a row (the restore's writes that move the revision forward), and a function that closes them. The client of
+// FromKubeconfig itself opens a connection per request.
+func (c *REST) Pooled(conns int) (Client, func()) {
+	t, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok || conns < 1 {
+		return c, func() {}
+	}
+	t2 := t.Clone()
+	t2.DisableKeepAlives = false
+	t2.MaxIdleConns, t2.MaxIdleConnsPerHost, t2.MaxConnsPerHost = conns, conns, conns
+	t2.IdleConnTimeout = 30 * time.Second
+	cp := *c
+	cp.HTTP = &http.Client{Timeout: c.HTTP.Timeout, Transport: t2}
+	return &cp, t2.CloseIdleConnections
+}
+
 func (c *REST) path(r Resource, namespace, name, sub string) string {
 	p := "/api/" + r.Version
 	if r.Group != "" {

@@ -12,7 +12,13 @@
 #   init     wait until etcd and the API server of every joiner are down ($PEER_TIMEOUT, else leave untouched); stop
 #            rke2-server; copy the etcd directory; run `rke2 server --cluster-reset --cluster-reset-restore-path=…`
 #            as a unit of its own (same environment files as rke2-server); on failure put the copy back and start
-#            rke2-server with the old data; on success start rke2-server, wait for the API, write the ConfigMap.
+#            rke2-server with the old data; on success start rke2-server, wait for the API, write the ConfigMap with
+#            restored=$ID and revBefore (etcd's revision when everything had stopped), wait until the controller has
+#            moved the revision of the restored cluster past it (key "pumped", at most $PUMP_TIMEOUT), restart
+#            kube-apiserver, and only then write resetDone=$ID, on which the joiners rejoin. Why: a client that was
+#            not restarted watches from the resource version it had reached before the restore; the API server
+#            sends it nothing until the cluster is past that version. With the revision moved and an API server
+#            started after that, every such watch is answered "too old resource version" and the client lists again.
 #
 # Results: $DIR/result (one line: "ok" or "failed: <reason>"), $DIR/log, and, once an API answers, the key
 # node.<node name> of the ConfigMap. Environment: ID ROLE INIT_IP PEERS SOURCE SNAPSHOT [ARM_TIMEOUT PEER_TIMEOUT
@@ -21,7 +27,7 @@
 set -u
 ID=${ID:?}; ROLE=${ROLE:?}; SOURCE=${SOURCE:-local}; SNAPSHOT=${SNAPSHOT:-}; INIT_IP=${INIT_IP:-}; PEERS=${PEERS:-}
 ARM_TIMEOUT=${ARM_TIMEOUT:-600}; PEER_TIMEOUT=${PEER_TIMEOUT:-300}; RESET_TIMEOUT=${RESET_TIMEOUT:-600}
-JOIN_TIMEOUT=${JOIN_TIMEOUT:-1500}; READY_TIMEOUT=${READY_TIMEOUT:-900}
+JOIN_TIMEOUT=${JOIN_TIMEOUT:-1500}; READY_TIMEOUT=${READY_TIMEOUT:-900}; PUMP_TIMEOUT=${PUMP_TIMEOUT:-2100}
 DATA=${RKE2_DATA_DIR:-/var/lib/rancher/rke2}; DB=$DATA/server/db
 DIR=/var/lib/rancher/e3-restore/$ID; CM=e3-restore-$ID
 KC=/etc/rancher/rke2/rke2.yaml
@@ -45,6 +51,28 @@ stop_server() { say "stopping rke2-server"; systemctl stop rke2-server
   # The static pods outlive the service (containers stay when the kubelet stops): etcd and the API server must go,
   # or two stopped joiners would still be a quorum of the old cluster.
   pkill -9 -x etcd; pkill -9 -x kube-apiserver; sleep 2; pkill -9 -x etcd; pkill -9 -x kube-apiserver; true; }
+# etcd_revision: the revision this server's etcd is at. Read from etcd's own metrics port (no quorum is needed, so it
+# works when the other servers have stopped), else with the etcdctl of the running etcd container. Prints nothing
+# when neither works.
+etcd_revision() { local r p
+  r=$(curl -s --max-time 5 http://127.0.0.1:2381/metrics 2>/dev/null | awk '$1=="etcd_debugging_mvcc_current_revision"{printf "%d",$2}')
+  if ! [ "${r:-0}" -gt 0 ] 2>/dev/null; then
+    p=$(pgrep -x etcd | head -n 1); r=""
+    [ -n "$p" ] && r=$(ETCDCTL_API=3 "/proc/$p/root/usr/local/bin/etcdctl" --endpoints https://127.0.0.1:2379 --command-timeout=5s \
+      --cacert "$DATA/server/tls/etcd/server-ca.crt" --cert "$DATA/server/tls/etcd/client.crt" --key "$DATA/server/tls/etcd/client.key" \
+      endpoint status -w json 2>/dev/null | sed -n 's/.*"revision":\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  fi
+  [ "${r:-0}" -gt 0 ] 2>/dev/null && echo "$r"; }
+# restart_apiserver: end kube-apiserver (the kubelet starts the static pod's container again) and wait until the new
+# one is ready. Its watch cache then begins at the revision the cluster is at now.
+restart_apiserver() { local old new end=$(( SECONDS + READY_TIMEOUT ))
+  old=$(pgrep -x kube-apiserver | head -n 1); [ -n "$old" ] || { say "no kube-apiserver process to restart"; return 1; }
+  say "restarting kube-apiserver (pid $old)"; kill -TERM "$old"
+  while [ $SECONDS -lt $end ]; do
+    new=$(pgrep -x kube-apiserver | head -n 1)
+    if [ -n "$new" ] && [ "$new" != "$old" ] && kc get --raw /readyz >/dev/null 2>&1; then say "kube-apiserver is back (pid $new)"; return 0; fi
+    sleep 2; done
+  say "kube-apiserver did not become ready again within ${READY_TIMEOUT}s"; return 1; }
 wait_node_ready() { local end=$(( SECONDS + READY_TIMEOUT ))
   while [ $SECONDS -lt $end ]; do
     [ "$(kc get node "$NODE" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ] && return 0; sleep 5; done; return 1; }
@@ -111,6 +139,9 @@ if [ "$ROLE" = joiner ]; then
   echo stopped > "$DIR/state"; stop_server
   end=$(( SECONDS + JOIN_TIMEOUT )); fellback=0
   while [ "$(cmkey kci resetDone)" != "$ID" ]; do
+    # The init server serves the restored data and waits for the controller to move the revision forward: that is not
+    # a reason to go back to the data from before, however long it takes.
+    [ $fellback = 0 ] && [ "$(cmkey kci restored)" = "$ID" ] && end=$(( SECONDS + JOIN_TIMEOUT ))
     if [ $SECONDS -ge $end ] && [ $fellback = 0 ]; then
       say "the init server did not serve the restored data within ${JOIN_TIMEOUT}s: starting rke2-server with the data this node had"
       systemctl start --no-block rke2-server; fellback=1; echo fellback > "$DIR/state"
@@ -158,6 +189,10 @@ for p in $PEERS; do
   say "server $p is down"
 done
 RKE2=$(command -v rke2) || { report "failed: no rke2 binary on $NODE"; exit 1; }
+# Every other server is down, so nothing can be written any more: this is the last revision a client can have seen
+# (but for entries the other servers had committed and this one had not applied when they stopped; the controller
+# adds a margin).
+REVB=$(etcd_revision); say "etcd revision before the restore: ${REVB:-unknown}"
 echo stopped > "$DIR/state"; stop_server
 rm -rf "$DIR/etcd-before"; cp -a "$DB/etcd" "$DIR/etcd-before" || { say "cannot copy the etcd directory"; systemctl start --no-block rke2-server; report "failed: could not copy the etcd directory before the restore; rke2-server started again unchanged"; exit 1; }
 rm -f "$DB/reset-flag"
@@ -198,8 +233,20 @@ until kc get --raw /readyz >/dev/null 2>&1; do
   [ $SECONDS -ge $end ] && { report "failed: the API server did not become ready within ${READY_TIMEOUT}s after the reset"; exit 1; }
   sleep 3; done
 say "API ready with the restored data"
-until kc -n kube-system create configmap "$CM" "--from-literal=resetDone=$ID" "--from-literal=snapshot=$SNAPSHOT" >/dev/null 2>&1 \
-   || kc -n kube-system patch configmap "$CM" --type merge -p "{\"data\":{\"resetDone\":\"$ID\"}}" >/dev/null 2>&1; do
+until kc -n kube-system create configmap "$CM" "--from-literal=restored=$ID" "--from-literal=snapshot=$SNAPSHOT" "--from-literal=revBefore=${REVB:-0}" >/dev/null 2>&1 \
+   || kc -n kube-system patch configmap "$CM" --type merge -p "{\"data\":{\"restored\":\"$ID\",\"revBefore\":\"${REVB:-0}\"}}" >/dev/null 2>&1; do
+  [ $SECONDS -ge $end ] && { report "failed: could not write ConfigMap $CM after the reset"; exit 1; }
+  sleep 3; done
+# The controller moves the revision of the restored cluster past $REVB and answers with the key "pumped": the id when
+# it got there, anything else when it gave up. No answer within the limit: go on without (the result says so).
+echo pumping > "$DIR/state"; pend=$(( SECONDS + PUMP_TIMEOUT )); PUMPED=""
+until PUMPED=$(cmkey kc pumped) && [ -n "$PUMPED" ]; do
+  [ $SECONDS -ge $pend ] && { PUMPED="no-answer"; break; }
+  sleep 3; done
+say "revision moved by the controller: $PUMPED (now $(etcd_revision))"
+if [ "$PUMPED" = "$ID" ]; then restart_apiserver || PUMPED="apiserver-not-restarted"; fi
+end=$(( SECONDS + READY_TIMEOUT ))
+until kc -n kube-system patch configmap "$CM" --type merge -p "{\"data\":{\"resetDone\":\"$ID\",\"pumpSeen\":\"$PUMPED\"}}" >/dev/null 2>&1; do
   [ $SECONDS -ge $end ] && { report "failed: could not write ConfigMap $CM after the reset"; exit 1; }
   sleep 3; done
 if wait_node_ready; then

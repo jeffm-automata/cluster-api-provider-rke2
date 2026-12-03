@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 
 // fake is an in-memory kube.Client.
 type fake struct {
+	mu      sync.Mutex
+	rev     uint64                 // the cluster's revision: every write is one more
 	objs    map[string]kube.Object // plural/namespace/name
 	logs    map[string]string
 	down    error // every call fails with this
@@ -23,12 +27,16 @@ type fake struct {
 	deleted []string
 }
 
-func newFake() *fake                              { return &fake{objs: map[string]kube.Object{}, logs: map[string]string{}} }
+func newFake() *fake {
+	return &fake{objs: map[string]kube.Object{}, logs: map[string]string{}, rev: 5000}
+}
 func key(r kube.Resource, ns, name string) string { return r.Plural + "/" + ns + "/" + name }
 func (f *fake) put(r kube.Resource, o kube.Object) {
 	f.objs[key(r, kube.Str(o, "metadata", "namespace"), kube.Str(o, "metadata", "name"))] = o
 }
 func (f *fake) Get(_ context.Context, r kube.Resource, ns, name string) (kube.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.down != nil {
 		return nil, f.down
 	}
@@ -38,6 +46,8 @@ func (f *fake) Get(_ context.Context, r kube.Resource, ns, name string) (kube.Ob
 	return nil, &kube.StatusError{Code: 404, Message: name + " not found"}
 }
 func (f *fake) List(_ context.Context, r kube.Resource, ns, sel string) ([]kube.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.down != nil {
 		return nil, f.down
 	}
@@ -57,6 +67,8 @@ func (f *fake) List(_ context.Context, r kube.Resource, ns, sel string) ([]kube.
 	return out, nil
 }
 func (f *fake) Create(_ context.Context, r kube.Resource, ns string, o kube.Object) (kube.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.down != nil {
 		return nil, f.down
 	}
@@ -65,7 +77,22 @@ func (f *fake) Create(_ context.Context, r kube.Resource, ns string, o kube.Obje
 		return nil, &kube.StatusError{Code: 409, Message: "already exists"}
 	}
 	f.objs[k] = o
-	return o, nil
+	return f.stamp(o), nil
+}
+
+// stamp gives a written object the next revision and returns a copy with it, as the API server does.
+func (f *fake) stamp(o kube.Object) kube.Object {
+	if f.rev == 0 {
+		return o
+	}
+	f.rev++
+	md, _ := o["metadata"].(map[string]any)
+	if md == nil {
+		md = map[string]any{}
+		o["metadata"] = md
+	}
+	md["resourceVersion"] = strconv.FormatUint(f.rev, 10)
+	return kube.Object{"metadata": map[string]any{"name": md["name"], "resourceVersion": md["resourceVersion"]}}
 }
 func merge(dst, src map[string]any) {
 	for k, v := range src {
@@ -82,6 +109,8 @@ func merge(dst, src map[string]any) {
 	}
 }
 func (f *fake) MergePatch(_ context.Context, r kube.Resource, ns, name, _ string, p kube.Object) (kube.Object, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.down != nil {
 		return nil, f.down
 	}
@@ -94,9 +123,14 @@ func (f *fake) MergePatch(_ context.Context, r kube.Resource, ns, name, _ string
 	_ = json.Unmarshal(b, &pp)
 	merge(o, pp)
 	f.patches = append(f.patches, key(r, ns, name)+" "+string(b))
+	if f.rev != 0 {
+		return f.stamp(o), nil
+	}
 	return o, nil
 }
 func (f *fake) Delete(_ context.Context, r kube.Resource, ns, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.down != nil {
 		return f.down
 	}
@@ -367,7 +401,36 @@ func TestHappyPathThreeServers(t *testing.T) {
 		}
 	}
 	w.wl.put(Nodes, node("cp-old", "10.0.0.7", true, false))
-	w.wl.put(ConfigMaps, kube.Object{"metadata": map[string]any{"name": ConfigMapName(id), "namespace": Namespace}, "data": map[string]any{"resetDone": id, "node.cp-b": "ok"}})
+	// The init server serves the snapshot's data (the cluster is back at an older revision) and waits: it has read
+	// etcd's revision when everything had stopped.
+	if st.RevisionAtGo < 5000 {
+		t.Fatalf("the revision at go must be kept: %+v", st)
+	}
+	before := st.RevisionAtGo + 30
+	w.wl.rev = 3000
+	w.wl.put(ConfigMaps, kube.Object{"metadata": map[string]any{"name": ConfigMapName(id), "namespace": Namespace},
+		"data": map[string]any{"restored": id, "revBefore": strconv.FormatUint(before, 10)}})
+	st = w.run("r1", "none", 1)
+	if st.Phase != v1alpha1.PhaseRestoring || st.Pump == nil || st.Pump.Mode != "exact" || st.Pump.RevisionBefore != before || st.Pump.Target != before+pumpMarginExact ||
+		st.Pump.RevisionRestored != 3001 || st.Pump.Writes == 0 || !strings.Contains(st.Message, "moving the revision forward") || w.cm()["pumped"] != nil {
+		t.Fatalf("the controller must write until the revision is past what clients saw: %+v %s cm=%v", st.Pump, st.Message, w.cm())
+	}
+	for i := 0; i < 50 && w.cm()["pumped"] == nil; i++ {
+		st = w.run("r1", "none", 1)
+	}
+	if w.cm()["pumped"] != id || st.Pump.Result != "reached" || st.Pump.Revision < st.Pump.Target || st.Pump.DoneAt == "" || w.wl.rev < before+pumpMarginExact {
+		t.Fatalf("the init server is told only when the target is reached: %+v cm=%v rev=%d", st.Pump, w.cm(), w.wl.rev)
+	}
+	for k := range w.wl.objs {
+		if strings.Contains(k, "e3-restore-pump-") {
+			t.Fatalf("the ConfigMaps the writes went to must be removed: %s", k)
+		}
+	}
+	writes := st.Pump.Writes
+	if st = w.run("r1", "none", 2); st.Pump.Writes != writes || !strings.Contains(st.Message, "restarts its kube-apiserver") {
+		t.Fatalf("nothing more is written while the init server restarts its API server: %+v %s", st.Pump, st.Message)
+	}
+	w.cm()["resetDone"], w.cm()["pumpSeen"], w.cm()["node.cp-b"] = id, id, "ok"
 	if st = w.run("r1", "none", 2); st.Phase != v1alpha1.PhaseRestoring || !strings.Contains(st.Message, "1 of 3 servers") {
 		t.Fatalf("after the reset: %+v", st)
 	}
@@ -395,6 +458,9 @@ func TestHappyPathThreeServers(t *testing.T) {
 	}
 	if len(st.RemovedNodes) != 1 || st.RemovedNodes[0] != "cp-old" || !strings.Contains(st.Message, "4 nodes Ready") {
 		t.Fatalf("the node no Machine claims must be removed, and only it: %+v", st)
+	}
+	if !strings.Contains(st.Message, "the revision was moved from 3001 to ") || !strings.Contains(st.Message, fmt.Sprintf("before the restore it was %d", before)) || strings.Contains(st.Message, "WARNING") {
+		t.Fatalf("the end must say what happened to the revision: %s", st.Message)
 	}
 	// A final restore is never run again.
 	n := len(w.mgmt.patches)
@@ -465,7 +531,7 @@ func TestNoResultWithinLimit(t *testing.T) {
 	w := newWorld(t)
 	w.toRestoring()
 	w.wl.down = errors.New("connection refused")
-	w.now = w.now.Add(2 * time.Hour)
+	w.now = w.now.Add(3 * time.Hour) // the limit includes the time the controller may write to move the revision
 	st := w.run("r1", "none", 3)
 	w.mustFail(st, "no result within")
 	if !strings.Contains(st.Message, "does not answer") {
@@ -521,7 +587,8 @@ func TestUnpauseIsRetried(t *testing.T) {
 }
 
 func TestNodeScriptIsEmbeddedAndSound(t *testing.T) {
-	for _, want := range []string{"--cluster-reset", "--etcd-s3=false", "/^server:/d", "resetDone", "etcd-before"} {
+	for _, want := range []string{"--cluster-reset", "--etcd-s3=false", "/^server:/d", "resetDone", "etcd-before",
+		"etcd_debugging_mvcc_current_revision", "restored=$ID", "revBefore=", "cmkey kc pumped", "restart_apiserver ||", "pumpSeen"} {
 		if !strings.Contains(nodeScript, want) {
 			t.Errorf("node script lacks %q", want)
 		}

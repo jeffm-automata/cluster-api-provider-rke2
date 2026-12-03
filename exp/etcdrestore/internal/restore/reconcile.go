@@ -437,9 +437,13 @@ func (r *Reconciler) arm(ctx context.Context, er *v1alpha1.EtcdRestore) time.Dur
 		}
 		return 3 * time.Second
 	}
-	if _, err := wl.MergePatch(ctx, ConfigMaps, Namespace, ConfigMapName(st.ID), "", kube.Object{"data": kube.Object{"go": "true"}}); err != nil {
+	started, err := wl.MergePatch(ctx, ConfigMaps, Namespace, ConfigMapName(st.ID), "", kube.Object{"data": kube.Object{"go": "true"}})
+	if err != nil {
 		return r.armFailed(ctx, er, wl, fmt.Sprintf("starting the restore (ConfigMap): %v", err))
 	}
+	// The cluster's revision now: clients have seen at least this much (the init server reads the exact value when
+	// the other servers have stopped).
+	st.RevisionAtGo = revisionOf(started)
 	st.StartedAt = r.stamp()
 	r.enter(er, v1alpha1.PhaseRestoring, fmt.Sprintf("the servers stop; %s restores %s; the cluster's API is away meanwhile", initServer(st).Name, er.Spec.SnapshotName))
 	return 10 * time.Second
@@ -482,7 +486,7 @@ func (r *Reconciler) markAgents(ctx context.Context, wl kube.Client, st *v1alpha
 
 func (r *Reconciler) restoring(ctx context.Context, er *v1alpha1.EtcdRestore) time.Duration {
 	st, t := &er.Status, Defaults(er.Spec.Timeouts)
-	limit := time.Duration(t.Peer+t.Reset+2*t.Join+2*t.Ready)*time.Second + slack
+	limit := time.Duration(t.Peer+t.Reset+2*t.Join+2*t.Ready)*time.Second + pumpLimit + slack
 	last := "the cluster's API does not answer"
 	wl, err := r.workload(ctx, er)
 	var cm kube.Object
@@ -506,6 +510,20 @@ func (r *Reconciler) restoring(ctx context.Context, er *v1alpha1.EtcdRestore) ti
 			if strings.HasPrefix(res, "failed") && (failed == "" || st.Servers[i].Role == "init") {
 				failed = fmt.Sprintf("%s: %s", st.Servers[i].Name, res)
 			}
+		}
+		if seen, _ := data["pumpSeen"].(string); reset && seen != "" && seen != st.ID {
+			// The init server went on without a moved revision, or could not restart its kube-apiserver.
+			if st.Pump == nil {
+				st.Pump = &v1alpha1.Pump{}
+			}
+			if st.Pump.Result == "" || st.Pump.Result == "reached" {
+				st.Pump.Result = "the init server reported: " + seen
+			}
+		}
+		if data["restored"] == st.ID && !reset && failed == "" {
+			// The init server serves the snapshot's data and waits: the revision is moved past what clients had seen
+			// before the other servers rejoin (pump.go).
+			return r.pumpInPlace(ctx, er, wl, data)
 		}
 		switch {
 		case reset && reported == len(st.Servers) && failed == "":
@@ -610,10 +628,16 @@ func (r *Reconciler) verify(ctx context.Context, er *v1alpha1.EtcdRestore) time.
 	}
 	_ = wl.Delete(ctx, ConfigMaps, Namespace, ConfigMapName(st.ID))
 	_ = r.markAgents(ctx, wl, st, nil)
+	pumpCleanup(ctx, wl, st.ID)
 	msg := fmt.Sprintf("restored from %s (%s); %d nodes Ready", er.Spec.SnapshotName, st.Source, ready)
 	if len(st.RemovedNodes) > 0 {
 		msg += "; removed nodes that no Machine claims: " + strings.Join(st.RemovedNodes, ", ")
 	}
+	if st.Pump == nil {
+		// a init server unit from before this controller: it did not wait for the revision to be moved
+		st.Pump = &v1alpha1.Pump{Result: "the init server did not ask for it"}
+	}
+	msg += pumpNote(st)
 	return r.finish(ctx, er, v1alpha1.PhaseSucceeded, msg)
 }
 

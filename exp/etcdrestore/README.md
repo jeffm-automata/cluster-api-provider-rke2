@@ -1,4 +1,4 @@
-# EtcdRestore (experimental): in-place etcd restore for clusters with an RKE2ControlPlane
+# EtcdRestore (experimental): etcd restore from a snapshot for clusters with an RKE2ControlPlane
 
 One `EtcdRestore` object (namespace of the Cluster API `Cluster`) rolls the cluster's etcd back to a snapshot that RKE2
 lists (`ETCDSnapshotFile`): a file on a server node or an object in the S3 bucket the control plane's `backupConfig`
@@ -26,8 +26,40 @@ Status: `phase` (`Validating`, `Arming`, `Restoring`, `Verifying`, `Succeeded`, 
    the joiners stop `rke2-server` and end etcd and the API server; the init server runs
    `rke2 server --cluster-reset --cluster-reset-restore-path=…` from a copy of its configuration without `server:`,
    starts again and writes the result; the joiners rejoin with an empty etcd directory, one at a time.
-4. *Verifying*: agent nodes restart `rke2-agent` (their kubelets watch from a resource version of the future), every
-   node Ready, Node objects that no Machine claims are removed, the `Cluster` is unpaused.
+   Before the joiners are let in, the controller moves the revision of the restored cluster past the one the cluster
+   had when it stopped (see "Clients from before the restore"), and the init server restarts its `kube-apiserver`.
+4. *Verifying*: agent nodes restart `rke2-agent`, every node Ready, Node objects that no Machine claims are removed,
+   the `Cluster` is unpaused.
+
+When the cluster's API does not answer at all (every control plane machine lost), nothing can be restored in place:
+the controller checks the snapshot in the S3 bucket itself and asks the control plane provider to rebuild the control
+plane from it (annotation `controlplane.cluster.x-k8s.io/rke2-etcd-restore` on the `RKE2ControlPlane`; needs a
+provider with restore support, branch `agent/RESTOREB-e3p`). Phases then: `Validating`, `Rebuilding`, `Verifying`.
+
+## Clients from before the restore
+
+A restore sets etcd back to the snapshot's revision. A client that is not restarted (the kubelet and every pod of a
+node that was kept; after a restore in place every pod that kept running) starts its watch again at the resource
+version it had reached. `kube-apiserver` refuses a version that is older than its watch cache ("too old resource
+version", the client lists again) but accepts one that is newer than the cluster and then drops every event at or
+below it: the client sees nothing until the cluster has made up what was written between the snapshot and the
+restore, and never sees what happened before that.
+
+etcd's own remedy is `etcdutl snapshot restore --bump-revision N --mark-compacted`. RKE2 does not pass these options
+to the restore it runs and ships no `etcdutl`, so the controller does the same with ordinary writes
+(`internal/restore/pump.go`):
+
+1. it writes small ConfigMaps in `kube-system` (each write is one revision, 96 writers) until the revision is past
+   what any client can have seen, plus a margin. In place that revision is known: the init server reads etcd's
+   revision when every other server has stopped. After the loss of the control plane nobody knows it; the controller
+   writes until the kubelet of every kept node starts a new pod (the Job that restarts `rke2-agent` there, created
+   again every 15 s), and a margin more;
+2. every `kube-apiserver` that started before that is restarted once (in place by the init server's unit, after a
+   rebuild by a Job on each such server). Its watch cache then begins above every old version, so each watch from
+   before the restore is answered "too old resource version" and its client lists again.
+
+The cost grows with what the cluster wrote between the snapshot and the restore (the writes are limited to 30
+minutes; the result message says what was reached, and warns when the revision could not be moved).
 
 Failure behaviour: a wrong name or an unreachable store fails in step 1. If the reset fails, the init server puts its
 copy of the etcd directory back; joiners that see no restored init server within `joinSeconds` start again with the data
@@ -35,9 +67,12 @@ they had.
 
 ## Limits
 
-- No restore when the cluster's API is gone (every control plane machine lost): the nodes are reached through the API.
-  That needs changes in the control plane provider itself.
-- x86-64 lab runs only; RKE2 v1.37.1+rke2r1; SELinux enforcing; three servers and one agent, and not more.
+- When the cluster's API is gone the restore needs a control plane provider with restore support and a snapshot in
+  the S3 store; a file on a node cannot be used.
+- Moving the revision is not exact after the loss of the control plane (it is found by watching a kept node), costs
+  time in proportion to the age of the snapshot, and does not reach clients of the cluster that live elsewhere and
+  watch a resource the API server serves without its watch cache.
+- x86-64 lab runs only; SELinux enforcing; three servers and one agent, and not more.
 - Standard library only (`internal/kube` is a small REST client) so that it could be delivered without an image in the
   lab; the logic in `internal/restore` sees clusters through `kube.Client` and is meant to move into a
   controller-runtime reconciler.

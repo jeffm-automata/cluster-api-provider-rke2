@@ -35,6 +35,7 @@ func main() {
 	log.Printf("etcd-restore-controller started; node image %s", *image)
 	next := map[string]time.Time{} // uid -> not before
 	listErr := ""
+	soon := false
 	for {
 		// Listed in every namespace; what the controller may read and write there is decided by RoleBindings.
 		items, err := mgmt.List(ctx, restore.Restores, "", "")
@@ -46,6 +47,7 @@ func main() {
 		} else {
 			listErr = ""
 			seen := map[string]bool{}
+			soon = false
 			for _, o := range items {
 				uid := kube.Str(o, "metadata", "uid")
 				seen[uid] = true
@@ -60,6 +62,8 @@ func main() {
 				}
 				if again > 0 {
 					next[uid] = time.Now().Add(again)
+					// A restore that is writing to move the revision forward asks to be called again at once.
+					soon = soon || again < *interval
 				}
 			}
 			for uid := range next {
@@ -72,7 +76,14 @@ func main() {
 		case <-ctx.Done():
 			log.Printf("stopping")
 			return
-		case <-time.After(*interval):
+		case <-time.After(pause(*interval, soon)):
 		}
 	}
+}
+
+func pause(interval time.Duration, soon bool) time.Duration {
+	if soon && interval > time.Second {
+		return time.Second
+	}
+	return interval
 }

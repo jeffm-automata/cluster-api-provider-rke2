@@ -59,13 +59,13 @@ const (
 	// had reached in the cluster that is gone. The restored cluster is behind that version by everything that was
 	// written between the snapshot and the loss, and the API server does not refuse such a watch: it delivers
 	// nothing until the cluster has passed that version, and what was created before is never delivered. A Job
-	// created too early is therefore never started. Only a pod created later reaches the node, and only trying
-	// tells when (seen in the lab on 2026-12-03: the first Job, created 66 s after the restored API answered, was
-	// still not started when its 15 minutes ended).
-	agentRetryEvery = 45 * time.Second
+	// created too early is therefore never started (seen in the lab on 2026-12-03). Only a pod created later reaches
+	// the node. Since RESTOREFIX the controller does not wait for the cluster to get there by itself: while a Job
+	// is not started it writes to the cluster (pump.go), and the Job that is started tells it that the kubelet's
+	// version is passed. The interval is short because it decides how soon that is noticed.
+	agentRetryEvery = 15 * time.Second
 	// agentRestartGiveUp: after this long in Verifying without a started pod the restore ends as Failed and says what
-	// to do by hand. The wait grows with the age of the snapshot at the loss; this covers a snapshot that was some
-	// tens of minutes old.
+	// to do by hand.
 	agentRestartGiveUp = 30 * time.Minute
 )
 
@@ -330,6 +330,7 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 			st.AgentRestarts = map[string]*v1alpha1.AgentRestart{}
 		}
 		done := 0
+		blind := false
 		var retried []string
 		for i, a := range st.Agents {
 			ar := st.AgentRestarts[a]
@@ -364,24 +365,47 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 			since, _ := time.Parse(time.RFC3339, ar.Since)
 			if r.Now().Sub(since) > agentRetryEvery && !jobPodStarted(ctx, wl, name) {
 				if r.since(er) > agentRestartGiveUp {
-					return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but rke2-agent could not be restarted on %s: its kubelet started none of %d Jobs in %s. "+
+					wrote := ""
+					if st.Pump != nil {
+						wrote = fmt.Sprintf(" although the controller moved the revision from %d to %d with %d writes", st.Pump.RevisionRestored, st.Pump.Revision, st.Pump.Writes)
+					}
+					return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but rke2-agent could not be restarted on %s: its kubelet started none of %d Jobs in %s%s. "+
 						"A kubelet that was kept through the loss sees new pods only when the restored cluster has made up what was written between the snapshot and the loss. "+
-						"Restart it there by hand (systemctl restart rke2-agent), or replace the worker machine.", er.Spec.SnapshotName, a, ar.Attempt, agentRestartGiveUp))
+						"Restart it there by hand (systemctl restart rke2-agent), or replace the worker machine.", er.Spec.SnapshotName, a, ar.Attempt, agentRestartGiveUp, wrote))
 				}
 				if err := wl.Delete(ctx, Jobs, Namespace, name); err != nil {
 					return wait(fmt.Sprintf("replacing the Job that restarts rke2-agent on %s: %v", a, err))
 				}
 				ar.Attempt++
 				ar.Since = ""
+				blind = true
 				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
 			} else if ar.Attempt > 1 {
+				blind = blind || !jobPodStarted(ctx, wl, name)
 				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
 			}
 		}
 		if done < len(st.Agents) {
 			why := fmt.Sprintf("rke2-agent restarted on %d of %d agent nodes", done, len(st.Agents))
+			if blind {
+				// The kubelet of a kept node does not see new pods: the cluster is behind what that kubelet had seen.
+				// Nobody knows by how much, so the controller writes until a Job is started.
+				if st.Pump == nil {
+					st.Pump = &v1alpha1.Pump{Mode: "observed"}
+				}
+				if st.Pump.RevisionRestored == 0 {
+					if err := r.pumpProbe(ctx, wl, st); err != nil {
+						return wait(fmt.Sprintf("%s; the first write that moves the revision forward failed: %v", why, err))
+					}
+				}
+				r.pumpStep(ctx, wl, st, 0)
+				st.Message = fmt.Sprintf("control plane rebuilt; %s (%s). The kubelet of a node that was kept does not see new pods until the restored cluster is past the revision that kubelet had seen: "+
+					"the controller moves the revision forward (from %d to %d so far, %d writes%s) and creates the Job again every %s until it is started",
+					why, strings.Join(retried, ", "), st.Pump.RevisionRestored, st.Pump.Revision, st.Pump.Writes, pumpRate(st.Pump), agentRetryEvery)
+				return time.Second
+			}
 			if len(retried) > 0 {
-				why += " (" + strings.Join(retried, ", ") + "; the kubelet of a node that was kept does not see pods created before the restored cluster has made up what was written between the snapshot and the loss, so the Job is created again every " + agentRetryEvery.String() + ")"
+				why += " (" + strings.Join(retried, ", ") + ")"
 			}
 			if r.since(er) > agentRestartLimit {
 				why += " (a node whose Job does not start does not see new pods; if this stays: restart rke2-agent there by hand, or replace the worker machine)"
@@ -389,7 +413,50 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 			return wait(why)
 		}
 		st.AgentsRestarted = true
-		return 15 * time.Second
+		return time.Second
+	}
+	// The kubelets of the kept nodes see new pods. Other clients on those nodes (the pods that kept running: the
+	// network, kube-proxy, anything with a watch) are in the same position with a version of their own, a little
+	// higher or lower: a margin more is written, and then every kube-apiserver from before that is restarted, so
+	// that each of these watches is answered "too old resource version" and its client lists again.
+	if len(st.Agents) > 0 && (st.Pump == nil || st.Pump.Result == "") {
+		if st.Pump == nil {
+			st.Pump = &v1alpha1.Pump{Mode: "observed"}
+		}
+		p := st.Pump
+		if p.RevisionRestored == 0 || p.Target == 0 {
+			if err := r.pumpProbe(ctx, wl, st); err != nil {
+				return wait(fmt.Sprintf("a write that moves the revision forward failed: %v", err))
+			}
+		}
+		if p.Target == 0 {
+			margin := pumpMarginObserved
+			if m := uint64(p.Writes) / 10; m > margin {
+				margin = m
+			}
+			p.Target = p.Revision + margin
+		}
+		switch {
+		case r.pumpStep(ctx, wl, st, p.Target):
+			p.Result, p.DoneAt = "reached", r.stamp()
+			pumpCleanup(ctx, wl, st.ID)
+		case r.pumpTimedOut(p):
+			p.Result, p.DoneAt = fmt.Sprintf("timeout: after %s the revision was at %d of %d", pumpLimit, p.Revision, p.Target), r.stamp()
+			pumpCleanup(ctx, wl, st.ID)
+		default:
+			st.Message = fmt.Sprintf("control plane rebuilt; the kubelets of the kept nodes see new pods again; moving the revision a margin further for the other clients on them: at %d, target %d (%d writes%s)",
+				p.Revision, p.Target, p.Writes, pumpRate(p))
+			return time.Second
+		}
+	}
+	if st.Pump != nil && st.Pump.Result == "reached" {
+		waitFor, failed := r.restartAPIServers(ctx, wl, st, nodes, claimed)
+		if failed != "" {
+			return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but %s.", er.Spec.SnapshotName, failed))
+		}
+		if waitFor != "" {
+			return wait(waitFor)
+		}
 	}
 	var notReady []string
 	ready := 0
@@ -434,6 +501,7 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 	if len(st.RemovedNodes) > 0 {
 		msg += "; removed nodes that no Machine claims: " + strings.Join(st.RemovedNodes, ", ")
 	}
+	msg += pumpNote(st)
 	return r.finish(ctx, er, v1alpha1.PhaseSucceeded, msg)
 }
 
