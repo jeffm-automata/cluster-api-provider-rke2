@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -262,6 +263,24 @@ func (c *REST) List(ctx context.Context, r Resource, namespace, labelSelector st
 		return nil, err
 	}
 	return l.Items, nil
+}
+
+// Revision returns the resource version the cluster is at (a consistent list of one object of r in namespace; the
+// answer's own resource version is etcd's revision). Nothing is written.
+func (c *REST) Revision(ctx context.Context, r Resource, namespace string) (uint64, error) {
+	b, err := c.do(ctx, http.MethodGet, c.path(r, namespace, "", "")+"?limit=1", "", nil)
+	if err != nil {
+		return 0, err
+	}
+	var l struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(b, &l); err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(l.Metadata.ResourceVersion, 10, 64)
 }
 
 // Create implements Client.

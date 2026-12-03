@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 func main() {
 	image := flag.String("node-image", restore.DefaultImage, "image of the Jobs on the workload cluster (needs nsenter and a shell)")
 	interval := flag.Duration("interval", 5*time.Second, "how often the restore objects are listed")
+	record := flag.String("record", "", "comma-separated clusters whose revision is read once a minute, so that a cluster can be moved past its last revision after the loss of its control plane: namespace/name, or a namespace for all of its clusters (that needs the right to list Clusters there)")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	mgmt, err := kube.InCluster()
@@ -32,6 +34,27 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	if *record != "" {
+		rec := restore.NewRecorder(time.Minute)
+		r.Seen = rec.Last
+		// The readings use a client of their own: a cluster that hangs must not hold up a restore.
+		reader := &restore.Reconciler{Mgmt: mgmt, Workload: func(kc []byte) (kube.Client, error) { return kube.FromKubeconfig(kc, 8*time.Second) }, Now: time.Now, Log: log.Printf}
+		namespaces := strings.Split(*record, ",")
+		go func() {
+			last := -1
+			for {
+				if n := reader.ReadAll(ctx, rec, namespaces); n != last {
+					log.Printf("recording revisions: %d clusters of [%s] answered", n, *record)
+					last = n
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(rec.Every):
+				}
+			}
+		}()
+	}
 	log.Printf("etcd-restore-controller started; node image %s", *image)
 	next := map[string]time.Time{} // uid -> not before
 	listErr := ""

@@ -133,12 +133,18 @@ type AgentRestart struct {
 // lists again.
 type Pump struct {
 	// Mode: "exact" when the revision before the restore is known (in place: read on the init server when everything
-	// had stopped), "guessed" when only the revision at "go" is known, "observed" after a rebuild (nobody knows the
-	// lost cluster's last revision: the controller writes until the kubelet of every kept node starts a new pod, and
-	// a margin more).
+	// had stopped), "guessed" when only the revision at "go" is known. After a rebuild nobody can ask the lost
+	// cluster: "recorded" when the controller had read the cluster's revision shortly before the loss (it reads it
+	// once a minute), "observed" when it had not, or when the record proved too low: the controller then writes
+	// until the kubelet of every kept node starts a new pod, and a margin more.
 	Mode string `json:"mode,omitempty"`
-	// RevisionBefore: the revision clients can have seen (exact, guessed), 0 when it is observed.
+	// RevisionBefore: the revision clients can have seen (exact, guessed, recorded), 0 when it is observed.
 	RevisionBefore uint64 `json:"revisionBefore,omitempty"`
+	// SeenAt: when the controller read RevisionBefore from the cluster (recorded).
+	SeenAt string `json:"seenAt,omitempty"`
+	// Witness: what the kubelets of the kept nodes showed after a rebuild: "saw new pods at once" or "blind until
+	// the revision was moved".
+	Witness string `json:"witness,omitempty"`
 	// RevisionRestored: the first revision the controller saw on the restored cluster.
 	RevisionRestored uint64 `json:"revisionRestored,omitempty"`
 	// Target: the revision to reach; 0 while it is not known yet (observed, before the kept nodes answer).
@@ -149,6 +155,9 @@ type Pump struct {
 	Errors    int     `json:"errors,omitempty"`
 	Seconds   float64 `json:"seconds,omitempty"`
 	StartedAt string  `json:"startedAt,omitempty"`
+	// Round counts how often the revision was moved to a target (2 when a recorded revision proved too low): the API
+	// servers are restarted after each.
+	Round int `json:"round,omitempty"`
 	// DoneAt: when Target was reached. Result: "reached", or why not ("timeout: …", "no node was kept: …").
 	DoneAt string `json:"doneAt,omitempty"`
 	Result string `json:"result,omitempty"`

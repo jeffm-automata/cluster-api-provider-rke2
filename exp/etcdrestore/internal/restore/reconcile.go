@@ -53,6 +53,9 @@ type Reconciler struct {
 	Log      func(format string, args ...any)
 	// S3Head asks the S3 store for a snapshot object before a rebuild; nil means s3check.Head.
 	S3Head S3Head
+	// Seen returns the last revision the controller read from a cluster while it answered (record.go); nil, or
+	// false, when there is none.
+	Seen func(namespace, cluster string) (Seen, bool)
 }
 
 func (r *Reconciler) logf(format string, args ...any) {
@@ -101,6 +104,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, obj kube.Object) (time.Durat
 		// pausedCluster, which is written explicitly (as is apiDownSince, cleared when the API answers again).
 		st["pausedCluster"] = er.Status.PausedCluster
 		st["apiDownSince"] = er.Status.APIDownSince
+		// The same for what is set back when a recorded revision proved too low after a rebuild (rebuild.go).
+		if p, pm := er.Status.Pump, kube.Nested(st, "pump"); p != nil && pm != nil {
+			m := pm.(map[string]any)
+			m["result"], m["target"], m["doneAt"] = p.Result, p.Target, p.DoneAt
+		}
+		if er.Status.APIServerRestarts == nil {
+			st["apiServerRestarts"] = nil
+		}
 		if _, err := r.Mgmt.MergePatch(ctx, Restores, er.Metadata.Namespace, er.Metadata.Name, "status", kube.Object{"status": st}); err != nil {
 			return 5 * time.Second, fmt.Errorf("write status: %w", err)
 		}
@@ -217,11 +228,19 @@ func (r *Reconciler) workload(ctx context.Context, er *v1alpha1.EtcdRestore) (ku
 	if err != nil {
 		return nil, fmt.Errorf("kubeconfig Secret %s-kubeconfig: %w", er.Spec.ClusterName, err)
 	}
-	data, err := base64.StdEncoding.DecodeString(kube.Str(sec, "data", "value"))
-	if err != nil || len(data) == 0 {
+	data, err := decodeKubeconfig(sec)
+	if err != nil {
 		return nil, fmt.Errorf("kubeconfig Secret %s-kubeconfig has no usable key \"value\"", er.Spec.ClusterName)
 	}
 	return r.Workload(data)
+}
+
+func decodeKubeconfig(sec kube.Object) ([]byte, error) {
+	data, err := base64.StdEncoding.DecodeString(kube.Str(sec, "data", "value"))
+	if err == nil && len(data) == 0 {
+		err = fmt.Errorf("empty")
+	}
+	return data, err
 }
 
 func (r *Reconciler) validate(ctx context.Context, er *v1alpha1.EtcdRestore) time.Duration {

@@ -51,9 +51,11 @@ to the restore it runs and ships no `etcdutl`, so the controller does the same w
 
 1. it writes small ConfigMaps in `kube-system` (each write is one revision, 96 writers) until the revision is past
    what any client can have seen, plus a margin. In place that revision is known: the init server reads etcd's
-   revision when every other server has stopped. After the loss of the control plane nobody knows it; the controller
-   writes until the kubelet of every kept node starts a new pod (the Job that restarts `rke2-agent` there, created
-   again every 15 s), and a margin more;
+   revision when every other server has stopped. After the loss of the control plane nobody can ask the cluster. The
+   controller therefore reads the revision of the clusters named with `-record` once a minute while they answer
+   (kept in memory, nothing is written) and moves the restored cluster past the last reading at once. The kubelet
+   of each kept node is the check: if it does not start a new pod (the Job that restarts `rke2-agent` there, created
+   again every 15 s), the reading was too low or missing, and the controller writes until it does, and a margin more;
 2. every `kube-apiserver` that started before that is restarted once (in place by the init server's unit, after a
    rebuild by a Job on each such server). Its watch cache then begins above every old version, so each watch from
    before the restore is answered "too old resource version" and its client lists again.
@@ -69,9 +71,11 @@ they had.
 
 - When the cluster's API is gone the restore needs a control plane provider with restore support and a snapshot in
   the S3 store; a file on a node cannot be used.
-- Moving the revision is not exact after the loss of the control plane (it is found by watching a kept node), costs
-  time in proportion to the age of the snapshot, and does not reach clients of the cluster that live elsewhere and
-  watch a resource the API server serves without its watch cache.
+- Moving the revision costs time in proportion to what the cluster wrote since the snapshot. After the loss of the
+  control plane it rests on the controller's last reading (lost when the controller restarts; too low when the
+  cluster wrote on while the management cluster could not reach it) and, failing that, on the kubelet of a kept
+  node; with neither (no reading, and the kubelet sees new pods at once) only a fixed margin is written and the
+  result says so. A resource the API server serves without its watch cache (events) is not covered.
 - x86-64 lab runs only; SELinux enforcing; three servers and one agent, and not more.
 - Standard library only (`internal/kube` is a small REST client) so that it could be delivered without an image in the
   lab; the logic in `internal/restore` sees clusters through `kube.Client` and is meant to move into a

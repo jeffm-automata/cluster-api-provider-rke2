@@ -86,3 +86,23 @@ func TestPooledKeepsConnectionsOpen(t *testing.T) {
 		t.Fatal("a client that cannot be pooled must be returned unchanged")
 	}
 }
+
+// Revision reads the cluster's resource version from a list of one object and writes nothing.
+func TestRevisionReadsTheListsResourceVersion(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Method + " " + r.URL.RequestURI()
+		_, _ = w.Write([]byte(`{"kind":"ConfigMapList","metadata":{"resourceVersion":"123456789012"},"items":[{"metadata":{"name":"a","resourceVersion":"7"}}]}`))
+	}))
+	defer srv.Close()
+	c := &REST{Host: srv.URL, HTTP: srv.Client()}
+	rev, err := c.Revision(context.Background(), Resource{Version: "v1", Plural: "configmaps"}, "kube-system")
+	if err != nil || rev != 123456789012 || got != "GET /api/v1/namespaces/kube-system/configmaps?limit=1" {
+		t.Fatalf("revision %d, %v, request %q", rev, err, got)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"metadata":{}}`)) }))
+	defer bad.Close()
+	if _, err := (&REST{Host: bad.URL, HTTP: bad.Client()}).Revision(context.Background(), Resource{Version: "v1", Plural: "configmaps"}, "kube-system"); err == nil {
+		t.Fatal("an answer without a resource version is an error")
+	}
+}

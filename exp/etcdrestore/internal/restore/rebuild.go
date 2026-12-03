@@ -207,6 +207,17 @@ func (r *Reconciler) requestRebuild(ctx context.Context, er *v1alpha1.EtcdRestor
 		return r.retryOrFail(er, fail, "writing the rebuild request on RKE2ControlPlane %q: %v.", cpName, err)
 	}
 	st.ControlPlane, st.Source, st.Location = cpName, v1alpha1.SourceS3, er.Spec.SnapshotName
+	// What the controller last read from the cluster while it answered is the best knowledge of the revision the lost
+	// cluster had reached. It is taken now, while the API is silent: the restored cluster will answer with a lower one.
+	if r.Seen != nil {
+		if seen, ok := r.Seen(ns, er.Spec.ClusterName); ok && seen.Revision > 0 {
+			margin := pumpMarginObserved
+			if m := 10 * seen.MaxStep; m > margin {
+				margin = m
+			}
+			st.Pump = &v1alpha1.Pump{Mode: "recorded", RevisionBefore: seen.Revision, SeenAt: seen.At.UTC().Format(time.RFC3339), Target: seen.Revision + margin}
+		}
+	}
 	st.StartedAt = r.stamp()
 	r.enter(er, v1alpha1.PhaseRebuilding, "the cluster's API does not answer; the control plane provider was asked to rebuild the control plane from the snapshot (it checks first that the control plane is gone)")
 	return 10 * time.Second
@@ -300,6 +311,39 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 		claimed[kube.Str(m, "status", "nodeRef", "name")] = true
 	}
 	rebuiltAt, _ := time.Parse(time.RFC3339, st.PhaseStartedAt)
+	// The controller had read the cluster's revision shortly before the loss: the restored cluster is moved past it
+	// at once, before the kept nodes have found the new servers. Their clients are then answered "too old resource
+	// version" at their first watch and list again.
+	if p := st.Pump; p != nil && p.Mode == "recorded" && p.Result == "" {
+		if p.RevisionRestored == 0 {
+			if err := r.pumpProbe(ctx, wl, st); err != nil {
+				return wait(fmt.Sprintf("the first write that moves the revision forward failed: %v", err))
+			}
+		}
+		switch {
+		case r.pumpStep(ctx, wl, st, p.Target):
+			p.Result, p.DoneAt = "reached", r.stamp()
+			pumpCleanup(ctx, wl, st.ID)
+		case r.pumpTimedOut(p):
+			p.Result, p.DoneAt = fmt.Sprintf("timeout: after %s the revision was at %d of %d", pumpLimit, p.Revision, p.Target), r.stamp()
+			pumpCleanup(ctx, wl, st.ID)
+		default:
+			st.Message = fmt.Sprintf("control plane rebuilt; moving the revision past the one the lost cluster had reached (%d when the controller last read it, at %s): at %d, target %d (%d writes%s)",
+				p.RevisionBefore, p.SeenAt, p.Revision, p.Target, p.Writes, pumpRate(p))
+			return time.Second
+		}
+	}
+	// Every kube-apiserver that started before the revision was moved is restarted once (also those of servers that
+	// join later, looked at in every call): its watch cache then begins above the old versions.
+	if st.Pump != nil && st.Pump.Result == "reached" {
+		waitFor, failed := r.restartAPIServers(ctx, wl, st, nodes, claimed)
+		if failed != "" {
+			return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but %s.", er.Spec.SnapshotName, failed))
+		}
+		if waitFor != "" {
+			return wait(waitFor)
+		}
+	}
 	if !st.AgentsRestarted {
 		// The agents are the nodes without the etcd role that a Machine claims. They are fixed once all of them are
 		// back, so that a Job is never created for a node that cannot run it. "Back" is a lease renewed after the
@@ -378,10 +422,10 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 				}
 				ar.Attempt++
 				ar.Since = ""
-				blind = true
+				blind = blind || ar.Attempt > blindAfter(st)
 				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
 			} else if ar.Attempt > 1 {
-				blind = blind || !jobPodStarted(ctx, wl, name)
+				blind = blind || (ar.Attempt > blindAfter(st) && !jobPodStarted(ctx, wl, name))
 				retried = append(retried, fmt.Sprintf("%s: Job %d", a, ar.Attempt))
 			}
 		}
@@ -393,6 +437,14 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 				if st.Pump == nil {
 					st.Pump = &v1alpha1.Pump{Mode: "observed"}
 				}
+				if st.Pump.Mode != "observed" {
+					// The revision was moved past the recorded one and the kubelet still sees nothing: the record was
+					// too low (the cluster wrote on while the controller could not read it). The kubelet decides now.
+					st.Pump.Mode, st.Pump.Result, st.Pump.Target, st.Pump.DoneAt = "observed", "", 0, ""
+					st.Pump.Round++
+					st.APIServerRestarts = nil
+				}
+				st.Pump.Witness = "blind until the revision was moved"
 				if st.Pump.RevisionRestored == 0 {
 					if err := r.pumpProbe(ctx, wl, st); err != nil {
 						return wait(fmt.Sprintf("%s; the first write that moves the revision forward failed: %v", why, err))
@@ -417,13 +469,17 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 	}
 	// The kubelets of the kept nodes see new pods. Other clients on those nodes (the pods that kept running: the
 	// network, kube-proxy, anything with a watch) are in the same position with a version of their own, a little
-	// higher or lower: a margin more is written, and then every kube-apiserver from before that is restarted, so
-	// that each of these watches is answered "too old resource version" and its client lists again.
+	// higher or lower. When the revision was moved past a recorded one, that is covered. When it was found by
+	// writing until the kubelets answered, or not found at all (they answered at once and there was no record), a
+	// margin more is written, and the API servers from before that are restarted (in the next call, above).
 	if len(st.Agents) > 0 && (st.Pump == nil || st.Pump.Result == "") {
 		if st.Pump == nil {
 			st.Pump = &v1alpha1.Pump{Mode: "observed"}
 		}
 		p := st.Pump
+		if p.Witness == "" {
+			p.Witness = "saw new pods at once"
+		}
 		if p.RevisionRestored == 0 || p.Target == 0 {
 			if err := r.pumpProbe(ctx, wl, st); err != nil {
 				return wait(fmt.Sprintf("a write that moves the revision forward failed: %v", err))
@@ -446,17 +502,11 @@ func (r *Reconciler) verifyRebuilt(ctx context.Context, er *v1alpha1.EtcdRestore
 		default:
 			st.Message = fmt.Sprintf("control plane rebuilt; the kubelets of the kept nodes see new pods again; moving the revision a margin further for the other clients on them: at %d, target %d (%d writes%s)",
 				p.Revision, p.Target, p.Writes, pumpRate(p))
-			return time.Second
 		}
+		return time.Second
 	}
-	if st.Pump != nil && st.Pump.Result == "reached" {
-		waitFor, failed := r.restartAPIServers(ctx, wl, st, nodes, claimed)
-		if failed != "" {
-			return r.finish(ctx, er, v1alpha1.PhaseFailed, fmt.Sprintf("the control plane was rebuilt from %s, but %s.", er.Spec.SnapshotName, failed))
-		}
-		if waitFor != "" {
-			return wait(waitFor)
-		}
+	if st.Pump != nil && st.Pump.Witness == "" && len(st.Agents) > 0 {
+		st.Pump.Witness = "saw new pods at once"
 	}
 	var notReady []string
 	ready := 0
@@ -528,4 +578,15 @@ func rebuildMachine(st *v1alpha1.EtcdRestoreStatus) string {
 		return st.Rebuild.Machine
 	}
 	return ""
+}
+
+// blindAfter says after how many Jobs that were not started a kept node's kubelet counts as blind. Without a
+// moved revision the second Job says so. After the revision was moved past a recorded one, the kubelet only has to
+// start its watch again, which can take longer than one interval when a kube-apiserver has just been restarted: the
+// fifth Job says so.
+func blindAfter(st *v1alpha1.EtcdRestoreStatus) int {
+	if st.Pump != nil && st.Pump.Mode == "recorded" && st.Pump.Result == "reached" {
+		return 4
+	}
+	return 1
 }

@@ -103,6 +103,8 @@ func merge(dst, src map[string]any) {
 			}
 			merge(d, m)
 			dst[k] = d
+		} else if v == nil {
+			delete(dst, k) // a JSON merge patch removes a key that is null
 		} else {
 			dst[k] = v
 		}
@@ -137,6 +139,16 @@ func (f *fake) Delete(_ context.Context, r kube.Resource, ns, name string) error
 	delete(f.objs, key(r, ns, name))
 	f.deleted = append(f.deleted, key(r, ns, name))
 	return nil
+}
+
+// Revision implements the reading of the cluster's revision (record.go).
+func (f *fake) Revision(_ context.Context, _ kube.Resource, _ string) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down != nil {
+		return 0, f.down
+	}
+	return f.rev, nil
 }
 func (f *fake) PodLog(_ context.Context, _, name string, _ int) (string, error) {
 	return f.logs[name], nil

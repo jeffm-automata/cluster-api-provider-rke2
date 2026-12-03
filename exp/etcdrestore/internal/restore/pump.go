@@ -208,8 +208,15 @@ func pumpNote(st *v1alpha1.EtcdRestoreStatus) string {
 		switch p.Mode {
 		case "guessed":
 			how = fmt.Sprintf("when the restore began it was %d; what it was when the servers stopped could not be read, so %d were added", p.RevisionBefore, pumpMarginGuessed)
+		case "recorded":
+			how = fmt.Sprintf("the controller had read revision %d from the cluster at %s, before the loss, and added a margin of %d; the kubelets of the kept nodes %s",
+				p.RevisionBefore, p.SeenAt, p.Target-p.RevisionBefore, p.Witness)
 		case "observed":
-			how = "nobody knows the lost cluster's last revision: the controller wrote until the kubelet of every kept node started a new pod, and a margin more"
+			how = "the controller had no reading of the lost cluster's revision that was high enough: it wrote until the kubelet of every kept node started a new pod, and a margin more"
+			if p.Witness == "saw new pods at once" {
+				how = fmt.Sprintf("the controller had no reading of the lost cluster's revision and the kubelets of the kept nodes saw new pods at once, so nothing told it how far ahead other clients on those nodes are; only a margin of %d was written. "+
+					"If pods on a kept node do not react to changes, delete them", p.Target-p.RevisionRestored)
+			}
 		}
 		return fmt.Sprintf("; the revision was moved from %d to %d with %d writes in %.0f s (%s) and the API servers were started after that, so clients from before the restore list again",
 			p.RevisionRestored, p.Revision, p.Writes, p.Seconds, how)
@@ -280,7 +287,7 @@ func (r *Reconciler) pumpInPlace(ctx context.Context, er *v1alpha1.EtcdRestore, 
 // restartAPIServer restarts kube-apiserver on a server node and waits until the new one is ready. The kubelet starts
 // the static pod's container again. A mark on the node keeps a second pod from doing it twice.
 const restartAPIServer = hostPath + `
-M=/var/lib/rancher/e3-restore/apiserver-restarted-$ID
+M=/var/lib/rancher/e3-restore/apiserver-restarted-$ID-$ROUND
 if [ -e "$M" ]; then echo "kube-apiserver was already restarted for $ID on $(hostname)"; exit 0; fi
 old=$(pgrep -x kube-apiserver | head -n 1)
 [ -n "$old" ] || { echo "no kube-apiserver process on $(hostname)"; exit 1; }
@@ -357,8 +364,8 @@ func (r *Reconciler) restartAPIServers(ctx context.Context, wl kube.Client, st *
 			ar = &v1alpha1.AgentRestart{Attempt: 1, Since: r.stamp()}
 			st.APIServerRestarts[s] = ar
 		}
-		name := jobName(st.ID, "apiserver-"+nodeHash(s))
-		job := hostJob(name, st.ID, s, restartAPIServer, map[string]string{"ID": st.ID}, r.Image)
+		name := jobName(st.ID, fmt.Sprintf("apiserver-%s-%d", nodeHash(s), st.Pump.Round))
+		job := hostJob(name, st.ID, s, restartAPIServer, map[string]string{"ID": st.ID, "ROUND": strconv.Itoa(st.Pump.Round)}, r.Image)
 		job["spec"].(map[string]any)["activeDeadlineSeconds"] = 600
 		if _, err := wl.Create(ctx, Jobs, Namespace, job); err != nil && !kube.IsAlreadyExists(err) {
 			return fmt.Sprintf("creating the Job that restarts kube-apiserver on %s: %v", s, err), ""
