@@ -156,7 +156,7 @@ func (c *REST) Pooled(conns int) (Client, func()) {
 	t2 := t.Clone()
 	t2.DisableKeepAlives = false
 	t2.MaxIdleConns, t2.MaxIdleConnsPerHost, t2.MaxConnsPerHost = conns, conns, conns
-	t2.IdleConnTimeout = 30 * time.Second
+	t2.IdleConnTimeout = 90 * time.Second
 	cp := *c
 	cp.HTTP = &http.Client{Timeout: c.HTTP.Timeout, Transport: t2}
 	return &cp, t2.CloseIdleConnections

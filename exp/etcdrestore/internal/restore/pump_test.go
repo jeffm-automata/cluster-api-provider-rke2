@@ -291,3 +291,80 @@ func TestRebuiltMarginTimeoutIsSaid(t *testing.T) {
 		t.Fatalf("end: %s %s %+v", st.Phase, st.Message, st.Pump)
 	}
 }
+
+type poolingFake struct {
+	*fake
+	made, closed int
+}
+
+func (p *poolingFake) Pooled(int) (kube.Client, func()) {
+	p.made++
+	return p.fake, func() { p.closed++ }
+}
+
+// The connections of the writes are opened once for a restore, used by every batch, and closed with the cleanup.
+func TestPumpKeepsItsConnectionsAcrossBatches(t *testing.T) {
+	w := newWorld(t)
+	w.wl.rev = 100
+	pf := &poolingFake{fake: w.wl}
+	st := &v1alpha1.EtcdRestoreStatus{ID: "pool1", Pump: &v1alpha1.Pump{}}
+	for i := 0; i < 3; i++ {
+		w.r.pumpStep(context.Background(), pf, st, 100000)
+	}
+	other := &v1alpha1.EtcdRestoreStatus{ID: "pool2", Pump: &v1alpha1.Pump{}}
+	w.r.pumpStep(context.Background(), pf, other, 100000)
+	if pf.made != 2 || pf.closed != 0 || st.Pump.Writes != 3*pumpBatchWrites {
+		t.Fatalf("one set of connections for each restore, kept open: made %d closed %d writes %d", pf.made, pf.closed, st.Pump.Writes)
+	}
+	pumpCleanup(context.Background(), pf, "pool1")
+	pumpCleanup(context.Background(), pf, "pool1")
+	if pf.closed != 1 {
+		t.Fatalf("closed once with the cleanup: %d", pf.closed)
+	}
+	pumpCleanup(context.Background(), pf, "pool2")
+	w.r.pumpStep(context.Background(), pf, st, 100000)
+	if pf.made != 3 {
+		t.Fatalf("opened again when written again after a cleanup: %d", pf.made)
+	}
+	pumpCleanup(context.Background(), pf, "pool1")
+}
+
+// Two servers have an API server from before the revision was moved: the second is not touched until the Job of the
+// first has ended, also while the first server's node is not Ready.
+func TestRebuiltAPIServersAreRestartedOneAtATime(t *testing.T) {
+	l := rebuiltWorld(t)
+	l.run("r1", "none", 2)
+	l.finishJobs(true)
+	l.wl.put(Nodes, node("cp-two", "10.0.0.21", true, true))
+	l.mgmt.put(Machines, kube.Object{"metadata": map[string]any{"name": "c1-cp-two", "namespace": "tenant", "labels": map[string]any{"cluster.x-k8s.io/cluster-name": "c1"}},
+		"status": map[string]any{"nodeRef": map[string]any{"name": "cp-two"}}})
+	merge(l.mgmt.objs[key(ControlPlanes, "tenant", "c1-cp")], map[string]any{"spec": map[string]any{"replicas": float64(2)}, "status": map[string]any{"readyReplicas": float64(2)}})
+	apiServerPod(l, "cp-new", l.now.Add(-5*time.Minute))
+	apiServerPod(l, "cp-two", l.now.Add(-3*time.Minute))
+	st := l.status("r1")
+	for i := 0; i < 30 && len(st.APIServerRestarts) == 0; i++ {
+		st = l.run("r1", "none", 1)
+	}
+	count := func() (n int) {
+		for _, k := range l.jobs() {
+			if strings.Contains(k, "-apiserver-") {
+				n++
+			}
+		}
+		return n
+	}
+	if count() != 1 || st.APIServerRestarts["cp-new"] == nil || st.APIServerRestarts["cp-two"] != nil {
+		t.Fatalf("the first server only: %v %+v", l.jobs(), st.APIServerRestarts)
+	}
+	// its node is not Ready while its API server restarts: the other server still waits
+	l.wl.put(Nodes, node("cp-new", "10.0.0.20", true, false))
+	st = l.run("r1", "none", 3)
+	if count() != 1 || st.APIServerRestarts["cp-two"] != nil || !strings.Contains(st.Message, "kube-apiserver is restarted on cp-new") {
+		t.Fatalf("one at a time: %v %+v %s", l.jobs(), st.APIServerRestarts, st.Message)
+	}
+	l.finishJobs(true)
+	st = l.run("r1", "none", 2)
+	if count() != 2 || !st.APIServerRestarts["cp-new"].Done || st.APIServerRestarts["cp-two"] == nil {
+		t.Fatalf("then the second: %v %+v", l.jobs(), st.APIServerRestarts)
+	}
+}

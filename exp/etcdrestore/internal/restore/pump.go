@@ -39,8 +39,11 @@ import (
 // the node whose last version is a little higher than the kubelet's (the API server sends every watcher its current
 // version once a minute, so they are close together).
 var (
-	// pumpWorkers write at the same time, each to a ConfigMap of its own.
-	pumpWorkers = 96
+	// pumpWorkers write at the same time, each to a ConfigMap of its own. etcd commits the writes that wait together
+	// with one sync to disk, so the rate follows the number of writers as long as the disk is what limits it. On the
+	// lab's rebuilt control plane (one or two new servers, slow disks) 96 writers made about 50 writes a second, each
+	// waiting about a second for etcd (2026-12-03, run R0).
+	pumpWorkers = 384
 	// pumpBatch is how long one call of the reconciler writes before it stores what it reached.
 	pumpBatch = 8 * time.Second
 	// pumpBatchWrites limits the writes of one batch (0: no limit; the tests set it).
@@ -115,11 +118,7 @@ func (r *Reconciler) pumpStep(ctx context.Context, wl kube.Client, st *v1alpha1.
 	if target != 0 && p.Revision >= target {
 		return true
 	}
-	c, closeConns := wl, func() {}
-	if pl, ok := wl.(pooler); ok {
-		c, closeConns = pl.Pooled(pumpWorkers)
-	}
-	defer closeConns()
+	c := pooled(st.ID, wl)
 	var rev atomic.Uint64
 	rev.Store(p.Revision)
 	var writes, errs, budget atomic.Int64
@@ -177,8 +176,46 @@ func (r *Reconciler) pumpStep(ctx context.Context, wl kube.Client, st *v1alpha1.
 	return target != 0 && p.Revision >= target
 }
 
-// pumpCleanup removes the ConfigMaps the writes went to.
+// The connections of a restore's writes are kept from one batch to the next (a batch is 8 s; opening some hundred
+// TLS connections for each would cost more than the writes), and closed when the ConfigMaps are removed.
+var (
+	poolMu sync.Mutex
+	pools  = map[string]struct {
+		c     kube.Client
+		close func()
+	}{}
+)
+
+func pooled(id string, wl kube.Client) kube.Client {
+	pl, ok := wl.(pooler)
+	if !ok {
+		return wl
+	}
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if p, ok := pools[id]; ok {
+		return p.c
+	}
+	c, closeConns := pl.Pooled(pumpWorkers)
+	pools[id] = struct {
+		c     kube.Client
+		close func()
+	}{c, closeConns}
+	return c
+}
+
+func closePool(id string) {
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if p, ok := pools[id]; ok {
+		p.close()
+		delete(pools, id)
+	}
+}
+
+// pumpCleanup removes the ConfigMaps the writes went to and closes the connections of the writes.
 func pumpCleanup(ctx context.Context, wl kube.Client, id string) {
+	closePool(id)
 	for i := 0; i < pumpWorkers; i++ {
 		_ = wl.Delete(ctx, ConfigMaps, Namespace, pumpName(id, i))
 	}
@@ -345,6 +382,26 @@ func (r *Reconciler) restartAPIServers(ctx context.Context, wl kube.Client, st *
 	sort.Strings(servers)
 	if st.APIServerRestarts == nil {
 		st.APIServerRestarts = map[string]*v1alpha1.AgentRestart{}
+	}
+	// One at a time: a restart that has begun is finished before another server is looked at, also when its node is
+	// not Ready for the moment (it is, during the restart: in the lab's first run two API servers were restarted at
+	// the same time and the cluster's API was away for some seconds).
+	var begun []string
+	for s, ar := range st.APIServerRestarts {
+		if ar != nil && !ar.Done {
+			begun = append(begun, s)
+		}
+	}
+	if len(begun) > 0 {
+		sort.Strings(begun)
+		// first in the list; the others follow in the same call once it has ended
+		rest := servers[:0:0]
+		for _, s := range servers {
+			if s != begun[0] {
+				rest = append(rest, s)
+			}
+		}
+		servers = append([]string{begun[0]}, rest...)
 	}
 	for _, s := range servers {
 		ar := st.APIServerRestarts[s]
